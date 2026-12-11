@@ -716,6 +716,35 @@ struct PlaudWebLoginView: NSViewRepresentable {
                   if (raw !== null) rawValues.push(raw);
                 }
               }
+              // Plaud Web 4.0 (Dec 2026) keeps the pairs in `pld_session.tokens`
+              // ({byWsId: {wid: {token, refreshToken, refreshExpiresAt}}}) and the
+              // API domain in `pld_session.workspace` ({list: [{workspaceId, domain}]}).
+              const decodeOne = (raw) => {
+                let value = raw;
+                for (let i = 0; i < 2 && typeof value === 'string'; i += 1) {
+                  try { value = JSON.parse(value); } catch (_) { return null; }
+                }
+                return value;
+              };
+              const sessionTokens = decodeOne(localStorage.getItem('pld_session.tokens'));
+              const sessionWorkspace = decodeOne(localStorage.getItem('pld_session.workspace'));
+              if (sessionTokens && sessionTokens.byWsId && typeof sessionTokens.byWsId === 'object') {
+                const domains = {};
+                const listed = sessionWorkspace && Array.isArray(sessionWorkspace.list) ? sessionWorkspace.list : [];
+                for (const w of listed) {
+                  if (w && w.workspaceId) domains[w.workspaceId] = w.domain;
+                }
+                rawValues.push(JSON.stringify(Object.keys(sessionTokens.byWsId).map((wid) => {
+                  const pair = sessionTokens.byWsId[wid] || {};
+                  return {
+                    workspaceId: wid,
+                    workspaceToken: pair.token,
+                    refreshToken: pair.refreshToken,
+                    refreshExpiresAt: pair.refreshExpiresAt,
+                    domain: pair.domain || domains[wid] || null
+                  };
+                })));
+              }
               const decode = (raw) => {
                 let value = raw;
                 for (let i = 0; i < 2 && typeof value === 'string'; i += 1) {

@@ -33,6 +33,7 @@ app's Auth sheet / Embedded Web Login).
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -44,16 +45,28 @@ from typing import Any
 
 PLAUD_WEB_URL = "https://web.plaud.ai"
 
-# Returns all namespaced workspace entries. `bootstrap_workspace` then selects
-# the current Keychain JWT's exact wid, so another browser account cannot win
-# merely because its localStorage key happens to be enumerated first.
+# Returns all workspace entries: Plaud Web 3.x namespaced `:workspaceList`
+# values plus Plaud Web 4.0's `pld_session.tokens` pairs (flattened to the same
+# entry shape, with the API domain from `pld_session.workspace`).
+# `bootstrap_workspace` then selects the current Keychain JWT's exact wid, so
+# another browser account cannot win merely because its key is enumerated
+# first. No "{{" / "}}" sequences: the AppleScript template collapses them.
 CAPTURE_JS = (
-    "(() => { const out = []; for (const k of Object.keys(localStorage)) { "
-    'if (!k.startsWith("pld_") || !k.endsWith(":workspaceList")) continue; '
-    "let v = localStorage.getItem(k); for (let i = 0; i < 2 && "
+    "(() => { const out = []; const dec = (v) => { for (let i = 0; i < 2 && "
     "typeof v === 'string'; i += 1) { try { v = JSON.parse(v); } "
-    "catch (_) { v = null; break; } } if (Array.isArray(v)) out.push(...v); "
+    "catch (_) { return null; } } return v; }; "
+    "for (const k of Object.keys(localStorage)) { "
+    'if (!k.startsWith("pld_") || !k.endsWith(":workspaceList")) continue; '
+    "const v = dec(localStorage.getItem(k)); if (Array.isArray(v)) out.push(...v); "
     "else if (v && typeof v === 'object') out.push(v); } "
+    'const t = dec(localStorage.getItem("pld_session.tokens")); '
+    'const w = dec(localStorage.getItem("pld_session.workspace")); '
+    "const dom = {}; if (w && Array.isArray(w.list)) { for (const e of w.list) "
+    "{ if (e && e.workspaceId) dom[e.workspaceId] = e.domain; } } "
+    "if (t && t.byWsId && typeof t.byWsId === 'object') { "
+    "for (const [wid, p] of Object.entries(t.byWsId)) { if (!p || typeof p !== 'object') continue; "
+    "out.push({ workspaceId: wid, workspaceToken: p.token, refreshToken: p.refreshToken, "
+    "refreshExpiresAt: p.refreshExpiresAt, domain: p.domain || dom[wid] || null }); } } "
     "return JSON.stringify(out); })()"
 )
 
@@ -130,6 +143,41 @@ def capture_via_cmux(
 CHROME_PROFILES_DIR = Path.home() / "Library/Application Support/Google/Chrome"
 
 
+# Plaud Web 4.0 session store (replaces `pld_<uid>:workspaceList`).
+_V4_SESSION_KEYS = {"pld_session.tokens": "tokens", "pld_session.workspace": "workspace"}
+
+
+def _decode_stored(rec: Any) -> Any:
+    if rec is None or not getattr(rec, "is_live", False) or not rec.value:
+        return None
+    value: Any = rec.value
+    for _ in range(2):
+        if not isinstance(value, str):
+            break
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def _keep_best(best: dict[str, tuple[float, dict[str, Any]]], entry: Any) -> None:
+    """Keep each workspace's entry with the latest refresh horizon."""
+    if not isinstance(entry, dict):
+        return
+    wid = entry.get("workspaceId") or entry.get("workspace_id")
+    token = entry.get("refreshToken") or entry.get("refresh_token")
+    if not wid or not token:
+        return
+    try:
+        expiry = float(entry.get("refreshExpiresAt") or entry.get("refresh_expires_at") or 0)
+    except (TypeError, ValueError):
+        expiry = 0
+    key = str(wid)
+    if key not in best or expiry > best[key][0]:
+        best[key] = (expiry, entry)
+
+
 def capture_via_chrome_disk(
     *,
     runner: Runner = _default_runner,  # unused; kept for driver-interface parity
@@ -186,11 +234,24 @@ def capture_via_chrome_disk(
                     continue
                 latest_by_key: dict[str, Any] = {}
                 for rec in store.iter_records_for_storage_key(host, include_deletions=True):
-                    if not rec.script_key.endswith(":workspaceList"):
+                    if not (
+                        rec.script_key.endswith(":workspaceList")
+                        or rec.script_key in _V4_SESSION_KEYS
+                    ):
                         continue
                     previous = latest_by_key.get(rec.script_key)
                     if previous is None or rec.leveldb_seq_number > previous.leveldb_seq_number:
                         latest_by_key[rec.script_key] = rec
+                session = {
+                    name: _decode_stored(latest_by_key.pop(key))
+                    for key, name in _V4_SESSION_KEYS.items()
+                    if key in latest_by_key
+                }
+                from .ws_refresh import _session_tokens_entries
+
+                v4_entries = _session_tokens_entries(session) if session.get("tokens") else []
+                for entry in v4_entries:
+                    _keep_best(best_by_workspace, entry)
                 for rec in latest_by_key.values():
                     if not rec.is_live or not rec.value:
                         continue
@@ -207,23 +268,7 @@ def capture_via_chrome_disk(
                     except Exception:
                         continue
                     for entry in entries:
-                        if not isinstance(entry, dict):
-                            continue
-                        wid = entry.get("workspaceId") or entry.get("workspace_id")
-                        token = entry.get("refreshToken") or entry.get("refresh_token")
-                        if not wid or not token:
-                            continue
-                        try:
-                            expiry = float(
-                                entry.get("refreshExpiresAt")
-                                or entry.get("refresh_expires_at")
-                                or 0
-                            )
-                        except (TypeError, ValueError):
-                            expiry = 0
-                        key = str(wid)
-                        if key not in best_by_workspace or expiry > best_by_workspace[key][0]:
-                            best_by_workspace[key] = (expiry, entry)
+                        _keep_best(best_by_workspace, entry)
         finally:
             try:
                 store.close()

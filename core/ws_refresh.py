@@ -20,11 +20,12 @@ lives in web.plaud.ai localStorage), so it must be captured once. Three ways:
 
   1. App Plaud Web Login: the capture reads Plaud's namespaced localStorage
      workspace list, so a single in-app login arms automatic refresh.
-  2. `uv run plaud ws-bootstrap`: paste the workspaceList export. In the
-     web.plaud.ai devtools Console:
+  2. `uv run plaud ws-bootstrap`: paste the session export. In the
+     web.plaud.ai devtools Console (Plaud Web 4.0):
 
-         copy(localStorage.getItem(Object.keys(localStorage).find(k =>
-           k.startsWith("pld_") && k.endsWith(":workspaceList"))))
+         copy(localStorage.getItem("pld_session.tokens"))
+
+     (Plaud Web 3.x kept it under `pld_<uid>:workspaceList`; both parse.)
 
   3. Any tool that imports PLAUD_WS_REFRESH_TOKEN / PLAUD_WORKSPACE_ID into
      the Keychain credential bundle.
@@ -42,6 +43,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -189,6 +191,42 @@ def _normalize_domain(domain: str) -> str:
     return domain
 
 
+def _session_tokens_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten Plaud Web 4.0's session store into workspaceList-style entries.
+
+    4.0 (Dec 2026) replaced `pld_<uid>:workspaceList` with
+    `pld_session.tokens` = ``{"epoch", "byWsId": {wid: {"token",
+    "refreshToken", "refreshExpiresAt", ...}}}`` and keeps each workspace's
+    API domain in `pld_session.workspace` = ``{"list": [{"workspaceId",
+    "domain"}], "currentId"}``. Either value, or ``{"tokens": …,
+    "workspace": …}`` combining both, is accepted.
+    """
+    tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else data
+    by_ws = tokens.get("byWsId") if isinstance(tokens, dict) else None
+    if not isinstance(by_ws, dict):
+        return []
+    workspace = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+    domains = {
+        str(w.get("workspaceId")): w.get("domain")
+        for w in workspace.get("list") or []
+        if isinstance(w, dict) and w.get("workspaceId")
+    }
+    entries: list[dict[str, Any]] = []
+    for wid, pair in by_ws.items():
+        if not isinstance(pair, dict):
+            continue
+        entries.append(
+            {
+                "workspaceId": wid,
+                "workspaceToken": pair.get("token"),
+                "refreshToken": pair.get("refreshToken"),
+                "refreshExpiresAt": pair.get("refreshExpiresAt"),
+                "domain": pair.get("domain") or domains.get(str(wid)),
+            }
+        )
+    return entries
+
+
 def parse_workspace_list(text: str) -> list[WorkspaceBootstrap]:
     """Parse a web.plaud.ai `workspaceList` export (raw localStorage value or
     the devtools-console copy). Raises ValueError on non-JSON input; entries
@@ -200,7 +238,7 @@ def parse_workspace_list(text: str) -> list[WorkspaceBootstrap]:
     except json.JSONDecodeError as exc:
         raise ValueError(f"not valid JSON: {exc.msg}") from exc
     if isinstance(data, dict):
-        data = [data]
+        data = _session_tokens_entries(data) or [data]
     if not isinstance(data, list):
         raise ValueError("expected a JSON array of workspace entries")
 

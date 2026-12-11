@@ -134,17 +134,25 @@ let plaudAccountSessionRecoveryScript = #"""
 
   try {
     status("starting", "Refreshing the saved Plaud account session…");
+    // Plaud Web 4.0 (Dec 2026) moved the workspace pairs to
+    // `pld_session.tokens` and the workspace list to `pld_session.workspace`.
+    const sessionTokens = parseStored(localStorage.getItem("pld_session.tokens"));
+    const sessionWorkspace = parseStored(localStorage.getItem("pld_session.workspace"));
+    const isV4 = !!(sessionTokens && typeof sessionTokens === "object"
+      && sessionTokens.byWsId && typeof sessionTokens.byWsId === "object");
     const userId = scalar(parseStored(localStorage.getItem("pld_userId")));
-    if (!userId) throw new Error("account_session_missing");
+    if (!userId && !isV4) throw new Error("account_session_missing");
 
     const listKey = `pld_${userId}:workspaceList`;
-    const rawList = parseStored(localStorage.getItem(listKey));
+    const rawList = isV4
+      ? (sessionWorkspace && Array.isArray(sessionWorkspace.list) ? sessionWorkspace.list : [])
+      : parseStored(localStorage.getItem(listKey));
     const workspaceList = Array.isArray(rawList)
       ? rawList
       : (rawList && typeof rawList === "object" ? [rawList] : []);
-    let workspaceId = scalar(
-      parseStored(localStorage.getItem(`pld_${userId}:currentWorkspaceId`))
-    );
+    let workspaceId = isV4
+      ? scalar(sessionWorkspace && sessionWorkspace.currentId)
+      : scalar(parseStored(localStorage.getItem(`pld_${userId}:currentWorkspaceId`)));
     if (!workspaceId && workspaceList.length === 1) {
       workspaceId = String(
         workspaceList[0].workspaceId ?? workspaceList[0].workspace_id ?? ""
@@ -157,7 +165,9 @@ let plaudAccountSessionRecoveryScript = #"""
     ) === workspaceId);
     if (index < 0) throw new Error("workspace_missing");
     const current = workspaceList[index] || {};
-    const deviceId = scalar(parseStored(localStorage.getItem("pld_USER_TAG")));
+    // 4.0 sends `pld_DEVICE_ID` as x-device-id; 3.x used `pld_USER_TAG`.
+    const deviceId = scalar(parseStored(localStorage.getItem("pld_DEVICE_ID")))
+      || scalar(parseStored(localStorage.getItem("pld_USER_TAG")));
     if (!deviceId) throw new Error("device_id_missing");
 
     let domain = normalizeDomain(
@@ -257,8 +267,22 @@ let plaudAccountSessionRecoveryScript = #"""
     delete next.refresh_expires_in;
     delete next.refreshExpiresIn;
     delete next.refresh_token;
-    workspaceList[index] = next;
-    localStorage.setItem(listKey, JSON.stringify(workspaceList));
+    if (isV4) {
+      // Mirror the rotated pair into 4.0's own shape so the page keeps working.
+      const store = parseStored(localStorage.getItem("pld_session.tokens")) || {};
+      store.byWsId = store.byWsId && typeof store.byWsId === "object" ? store.byWsId : {};
+      store.byWsId[workspaceId] = Object.assign({}, store.byWsId[workspaceId] || {}, {
+        token: accessToken.trim(),
+        tokenType: "Bearer",
+        expiresAt: next.expiresAt,
+        refreshToken: refreshToken.trim(),
+        refreshExpiresAt: next.refreshExpiresAt
+      });
+      localStorage.setItem("pld_session.tokens", JSON.stringify(store));
+    } else {
+      workspaceList[index] = next;
+      localStorage.setItem(listKey, JSON.stringify(workspaceList));
+    }
 
     bridge.postMessage({
       kind: "recoveryCapture", generation: captureGeneration,
