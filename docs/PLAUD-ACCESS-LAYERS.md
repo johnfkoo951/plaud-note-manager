@@ -347,6 +347,35 @@ DevTools 캡쳐(`Copy as cURL`)로 확인. 인증은 기존 cURL 헤더 그대�
 
 미발굴 (캡쳐 필요): 세션 삭제/휴지통(`is_trash` PATCH 추정), 공유링크 생성(`/share` 계열 추정 — 응답에 URL/토큰), 트랜스크립트 세그먼트 텍스트 수정.
 
+### 11.2 Plaud 4.0 (2026-12) — 계정 마이그레이션과 `/file-app/v4`
+
+2026년 12월 Plaud가 계정을 "Plaud Intelligence"(API 4.0)로 옮겼다. 옮겨진 계정에 위 표의 옛 엔드포인트는
+HTTP 200 + `status: -1800907` ("Account migrated to 4.0")로 답한다. 인증 거부가 아니다 — 같은 토큰으로 4.0 API가 된다.
+앱(`core/client.py`)은 이 응답을 받으면 4.0으로 바꾸고 `data/plaud_api.json`에 기록한다(다음부터 바로 4.0). 공개 메서드 이름·반환형은 그대로다.
+
+| App 명령 | 4.0 HTTP | 경로 |
+|---|---|---|
+| `sync` / `list` | GET | `/file-app/v4/recordings/all` (cursor) · 휴지통 `/file-app/v4/folders/content?scope=trash` |
+| `contents` | GET | `/file-app/v4/files/detail/{file_id}` → `objects[]` → `/file-app/v4/files/contents/{content_id}` |
+| `audio-url` / `download` | POST | `/file-app/v4/download/audio` `{file_id, format:"mp3"}` → `data.url` (원본은 ogg) |
+| `folders` | GET | `/file-app/v4/folders/children?node_id=root` |
+| `folder-create` | POST | `/file-app/v4/nodes/folder` `{name, parent_node_id:"root"}` |
+| `folder-rename` | PATCH | `/file-app/v4/nodes/rename/{node_id}` `{name, icon, color, origin_version}` |
+| `folder-delete` | 이동 후 DELETE | 녹음을 Recordings로 옮긴 뒤 `/file-app/v4/nodes/trash` (폴더 휴지통은 안의 녹음까지 버린다) |
+| `move` | POST | `/file-app/v4/nodes/move` `{target_node_id, items:[{node_id: 래퍼, origin_version}]}` |
+| `rename` | PATCH | `/file-app/v4/nodes/rename/{녹음 노드}` |
+| `note-edit` · 화자 이름 | PATCH | `/file-app/v4/files/update/content/{file_id}` `{object_id, content_id, content, origin_version, has_replaced_speaker?}` |
+
+- **ID는 접두사만 붙었다** (계정 전체 실측 일치): 녹음 `X` → 파일 `of_X`, 녹음 노드 `on_f_X`, 래퍼 폴더 `on_w_X`; 폴더 `Y` → `on_fd_Y`.
+  마이그레이션 뒤 새 녹음만 `f_…`/`n_…`. 로컬 DB는 옛 ID를 그대로 쓰고 경계에서 바꾼다(`core/plaud_ids.py`) — 볼트 노트·`plaudnote://`·`data/transcripts/<id>` 무변경.
+- **트리**: 사용자 폴더(`on_fd_`) → 래퍼(`on_w_`, 녹음+산출물 묶음) → 녹음 노드(`on_f_`). 미분류 = 시스템 폴더 Recordings(`system_folder_type 1`), 휴지통 = 4.
+- **content object**: AUDIO, TRANSCRIPT(세그먼트 JSON, `segment_uid` 포함), POLISHED_TRANSCRIPT(웹 기본 표시), SUMMARY(markdown), OUTLINE, SUMMARY_BETA, HIGHLIGHTS, MARK_MEMO, MD(래퍼 안 노트).
+  화자 이름 변경은 TRANSCRIPT와 POLISHED_TRANSCRIPT 둘 다 고친다.
+- **낙관적 버전**: 노드·내용 쓰기는 `origin_version`(=`version_ms`)을 싣는다. 낡으면 `-1800313` → 새로 읽어 한 번 재시도.
+- **웹 저장소**: 4.0 웹은 `pld_<uid>:workspaceList` 대신 `pld_session.tokens` (`{byWsId:{wid:{token, refreshToken, refreshExpiresAt}}}`)와
+  `pld_session.workspace`(`{list:[{workspaceId, domain}], currentId}`)를 쓴다. x-device-id는 `pld_DEVICE_ID`. 워크스페이스 갱신 엔드포인트는 그대로.
+- **웹 셸**: `pld_vtag` 쿠키(httpOnly)가 `v4`면 `web-static.plaud.ai/plaud-web/`(React), 아니면 `plaud-web3/`(Vue). 웹 URL은 `/file/of_X`.
+
 ## 12. 채널 조합 패턴 (실전)
 
 ### 12.1 회의 워크플로우 (가장 흔한 풀스택 시나리오)
@@ -371,6 +400,7 @@ DevTools 캡쳐(`Copy as cURL`)로 확인. 인증은 기존 cURL 헤더 그대�
 
 ## 13. 변경 이력
 
+- **2026-12-11**: Plaud 4.0 계정 마이그레이션 대응 (§11.2). 옛 API `-1800907` 감지·자동 전환, ID 접두사 규칙, 4.0 웹 저장소 키.
 - **2026-09-06**: 공식 CLI 0.3.11 / MCP 0.3.10 배포물·설치 코드 재검증.
   - CLI 정제 전사·Outline·mark_memo·다중 요약 지원과 링크 본문 한계를 반영.
   - 전체 목록 수집과 최근 500개 검색을 구분하고 서버 화자 편집 라우팅 정정.

@@ -353,7 +353,8 @@ class Storage:
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     filename   = excluded.filename,
-                    filesize   = excluded.filesize,
+                    -- Plaud 4.0 listings carry no size: keep the known one.
+                    filesize   = COALESCE(excluded.filesize, files.filesize),
                     duration   = excluded.duration,
                     edit_time  = excluded.edit_time,
                     start_time = excluded.start_time,
@@ -376,6 +377,18 @@ class Storage:
                     for file in files
                 ],
             )
+            # Plaud 4.0 lists every recording with its folder, so a metadata
+            # sync keeps folder membership current without a content fetch.
+            # folder_id None = the listing did not say (pre-4.0): leave as is.
+            placed = [f for f in files if f.folder_id is not None]
+            if placed:
+                conn.executemany(
+                    "DELETE FROM file_folders WHERE file_id = ?", [(f.id,) for f in placed]
+                )
+                conn.executemany(
+                    "INSERT INTO file_folders (file_id, folder_id) VALUES (?, ?)",
+                    [(f.id, f.folder_id) for f in placed if f.folder_id],
+                )
 
     def mark_downloaded(self, file_id: str, local_path: Path, *, now: int) -> None:
         with self._connect() as conn:

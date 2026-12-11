@@ -21,6 +21,8 @@ own summary.
 
 from __future__ import annotations
 
+from .plaud_ids import local_file_id, web_file_url
+
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -458,7 +460,7 @@ def build_note_markdown(
     lines = fm.lines()
     lines.append("")
     lines.append(f"> [!info] Plaud 녹음 · {date}")
-    lines.append(f"> [web.plaud.ai](https://web.plaud.ai/file/{file_id}) · `{file_id}`")
+    lines.append(f"> [web.plaud.ai]({web_file_url(file_id)}) · `{file_id}`")
     if speakers:
         lines.append(f"> 참석자: {' '.join(f'[[{s}]]' for s in speakers)}")
     lines.append("")
@@ -747,7 +749,10 @@ def _plaud_url_id(values: list[str]) -> str:
     if len(set(values)) != 1 or not values[0].startswith(PLAUD_FILE_URL):
         return ""
     rest = values[0][len(PLAUD_FILE_URL) :]
-    return rest if rest and all(c.isalnum() or c in "-_" for c in rest) else ""
+    if not rest or not all(c.isalnum() or c in "-_" for c in rest):
+        return ""
+    # Plaud 4.0 links name a migrated recording `of_<legacy id>`.
+    return local_file_id(rest)
 
 
 def _note_owner(path: Path, kind: str) -> str:

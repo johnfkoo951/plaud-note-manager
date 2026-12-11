@@ -16,6 +16,8 @@ The two vaults get different artifacts, because they are for different things:
 
 from __future__ import annotations
 
+from .plaud_ids import web_file_url
+
 import re
 import time
 from dataclasses import dataclass, field, fields
@@ -275,7 +277,7 @@ def compose_to_wiki(
     frontmatter = WikiRawSourceFrontmatter(
         description=_wiki_description(title, template),
         collection_purpose=collection_purpose.strip(),
-        source=f"https://web.plaud.ai/file/{file_id}",
+        source=web_file_url(file_id),
         aliases=ctx["aliases"],
         tags=["raw-source", *note_tags(snapshot, "transcript")],
         authors=ctx["speakers"],
@@ -295,7 +297,7 @@ def compose_to_wiki(
             title=title,
             original_content=transcript.transcript,
             summary=summary,
-            plaud_url=f"https://web.plaud.ai/file/{file_id}",
+            plaud_url=web_file_url(file_id),
             recorded_date=date,
         )
     except WikiSchemaError as exc:

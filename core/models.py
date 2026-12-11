@@ -27,6 +27,9 @@ class PlaudFile(BaseModel):
     edit_time: int | None = None
     start_time: int | None = None
     end_time: int | None = None
+    # Plaud 4.0 lists each recording with its folder. None = the listing did
+    # not say (pre-4.0 API); "" = unfiled; otherwise the local folder id.
+    folder_id: str | None = None
 
 
 class FileListPage(BaseModel):

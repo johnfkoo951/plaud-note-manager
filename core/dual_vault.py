@@ -13,6 +13,8 @@ the vault's `Transcripts Inbox Guide` / `Transcripts Archive Guide`):
 
 from __future__ import annotations
 
+from .plaud_ids import web_file_url
+
 import json
 import re
 import time
@@ -129,7 +131,7 @@ def build_transcript_note(
         lines.append(f"# {title}")
     lines.append("")
     lines.append(f"> [!info] Plaud 녹음 · {date} · 듀얼 전사 (Plaud × ElevenLabs)")
-    lines.append(f"> [web.plaud.ai](https://web.plaud.ai/file/{file_id}) · `{file_id}`")
+    lines.append(f"> [web.plaud.ai]({web_file_url(file_id)}) · `{file_id}`")
     if speakers:
         lines.append(f"> 참석자: {' '.join(f'[[{s}]]' for s in speakers)}")
     lines.append("")

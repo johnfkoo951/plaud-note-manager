@@ -19,6 +19,8 @@ Plaud lane extras (matching the existing 08-1. Plaud notes): `date`
 
 from __future__ import annotations
 
+from .plaud_ids import web_file_url
+
 from dataclasses import dataclass, field
 from datetime import datetime
 from urllib.parse import quote
@@ -159,7 +161,7 @@ class CmdsFrontmatter:
         out.append(f"source: {self.source}")
         if self.plaud_id:
             out.append(f"plaud_id: {self.plaud_id}")
-            out.append(f"plaud_url: https://web.plaud.ai/file/{self.plaud_id}")
+            out.append(f"plaud_url: {web_file_url(self.plaud_id)}")
         if self.dual is not None:
             out.append(f"dual: {'true' if self.dual else 'false'}")
         if self.speakers:

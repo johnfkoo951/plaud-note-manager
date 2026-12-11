@@ -20,6 +20,10 @@ def _no_auto_refresh(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     import core.auth_status as auth_mod
 
     monkeypatch.setattr(auth_mod, "REJECTION_FILE", tmp_path / "auth_state.json")
+    # The live data dir records which Plaud API generation the account speaks
+    # (core.plaud_ids). Tests start from "unknown" and never write the real one.
+    monkeypatch.setenv("PLAUD_API_MARKER_FILE", str(tmp_path / "plaud_api.json"))
+    monkeypatch.delenv("PLAUD_API_VERSION", raising=False)
 
 
 @pytest.fixture(autouse=True)

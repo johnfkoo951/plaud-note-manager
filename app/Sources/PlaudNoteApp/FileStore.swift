@@ -1429,7 +1429,7 @@ final class FileStore: ObservableObject {
     }
 
     func plaudWebURL(_ fileID: String) -> URL? {
-        URL(string: "https://web.plaud.ai/file/\(fileID)")
+        PlaudWebLink.url(for: fileID)
     }
 
     func openInPlaudWeb(_ fileID: String) {
