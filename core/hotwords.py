@@ -120,10 +120,10 @@ def hotword_candidates(entry: GlossaryEntry) -> list[HotwordCandidate]:
     # TODO(user): decide what else one glossary line contributes. Options:
     #   - each 오류 as a correction pair: HotwordCandidate(word=entry.term,
     #     replaced_word=error, source_term=entry.term) — Plaud then rewrites
-    #     "형의지" to "형혜지" in its own transcripts;
-    #   - each 호칭 as a plain hotword (Plaud already holds "혜지", a 호칭 you
-    #     added by hand) — helps names said the short way, but short aliases
-    #     like "산" or "용" may also bias ordinary words;
+    #     the misheard spelling to the right one in its own transcripts;
+    #   - each 호칭 as a plain hotword (the account already holds short call
+    #     names added by hand) — helps names said the short way, but one-
+    #     syllable aliases may also bias ordinary words;
     #   - skip some kinds (e.g. only 인물/장소·기관, not 용어).
     return candidates
 
