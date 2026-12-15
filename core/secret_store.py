@@ -43,6 +43,11 @@ KEYCHAIN_OWNED_KEYS = (
     "PLAUD_WORKSPACE_ID",
     "PLAUD_WS_REFRESH_TOKEN",
     "PLAUD_WS_REFRESH_EXPIRES_AT",
+    # Non-secret lifecycle metadata kept with the tuple it describes: where the
+    # credential came from, and when the app's Plaud account session (the
+    # fixed 30-day login) ends. Never the account cookie itself.
+    "PLAUD_CREDENTIAL_SOURCE",
+    "PLAUD_ACCOUNT_SESSION_EXPIRES_AT",
 )
 _KEYCHAIN_OWNED = frozenset(KEYCHAIN_OWNED_KEYS)
 

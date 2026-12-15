@@ -51,8 +51,28 @@ enum PlaudWebCapturePolicy {
         }
     }
 
+    /// Hidden recovery keeps only a minted pair. In the login window a page
+    /// request is the sign-in *signal*; the pair kept for the CLI is the one
+    /// minted for it (`recoveryCapture`), so both kinds are accepted there.
     static func accepts(kind: String?, recoveryMode: Bool) -> Bool {
-        recoveryMode ? kind == "recoveryCapture" : kind == "capture"
+        if recoveryMode { return kind == "recoveryCapture" }
+        return kind == "capture" || kind == "recoveryCapture"
+    }
+
+    /// A page's own pair may complete a login only once minting a CLI pair
+    /// has failed — sharing a rotating family with the page is the fallback.
+    static func pageCaptureCompletesLogin(recoveryMode: Bool, mintFailed: Bool) -> Bool {
+        !recoveryMode && mintFailed
+    }
+
+    /// When the account session ends: the `pld_urt` cookie's expiry, epoch s.
+    static func accountSessionExpiry(_ cookies: [HTTPCookie]) -> Int? {
+        cookies
+            .filter { $0.name == "pld_urt" && trustedCookieDomain($0.domain) }
+            .compactMap { $0.expiresDate?.timeIntervalSince1970 }
+            .filter { $0.isFinite && $0 > 0 }
+            .max()
+            .map { Int($0) }
     }
 
     static func trustedCookieDomain(_ domain: String) -> Bool {
@@ -260,6 +280,12 @@ struct PlaudWebLoginView: NSViewRepresentable {
         var isEmitting = false
         var didCapture = false
         var didStartAccountRecovery = false
+        /// Login window: minting a CLI-owned pair failed, so the page's own
+        /// pair may be used (legacy, shares the page's rotating family).
+        var mintFailed = false
+        /// The pending capture is a pair minted for the CLI.
+        var latestCaptureIsMint = false
+        var latestAccountSessionExpiry: Int?
         var cookieReadAttempts = 0
         var workspaceReadAttempts = 0
         var lastSeenGeneration = 0
@@ -344,32 +370,62 @@ struct PlaudWebLoginView: NSViewRepresentable {
             candidate === webView || popups[ObjectIdentifier(candidate)] != nil
         }
 
-        private func runAccountSessionRecovery(in webView: WKWebView) {
+        private func runAccountSessionRecovery(
+            in webView: WKWebView, workspaceID: String = "", domain: String = ""
+        ) {
             guard captureEpoch.active, !didStartAccountRecovery, !didCapture else { return }
             let epoch = captureEpoch.id
             didStartAccountRecovery = true
-            onStatus("Recovering from the saved Plaud account session…")
+            onStatus(recoveryMode
+                ? "Recovering from the saved Plaud account session…"
+                : "Plaud 로그인 확인됨 — 이 앱 전용 연결을 발급받는 중…")
             // Unlike evaluateJavaScript, this API awaits the async recovery's
             // Promise instead of reporting an unsupported result immediately.
-            webView.callAsyncJavaScript("return await \(plaudAccountSessionRecoveryScript);",
-                                        arguments: [:], in: nil, in: .page) { [weak self, weak webView] result in
+            webView.callAsyncJavaScript(
+                "return await \(plaudAccountSessionRecoveryScript);",
+                arguments: ["expectedWorkspaceId": workspaceID, "expectedDomain": domain],
+                in: nil, in: .page
+            ) { [weak self, weak webView] result in
                 DispatchQueue.main.async {
                     guard let self, let webView, self.isCurrent(epoch, in: webView) else { return }
                     if case .failure(let error) = result {
-                        self.onStatus(
-                            "Plaud silent recovery failed: "
-                                + error.localizedDescription
-                        )
+                        if self.recoveryMode {
+                            self.onStatus("Plaud silent recovery failed: " + error.localizedDescription)
+                        } else {
+                            self.fallBackToPageCapture(error.localizedDescription)
+                        }
                         return
                     }
                     if case .success(let value) = result,
                        let body = value as? [String: Any],
-                       let status = body["status"] as? String,
-                       status == "needsLogin" {
-                        self.onStatus("Plaud account sign-in required.")
+                       let status = body["status"] as? String, status != "ok" {
+                        if !self.recoveryMode {
+                            self.fallBackToPageCapture(body["detail"] as? String ?? status)
+                        } else if status == "needsLogin" {
+                            self.onStatus("Plaud account sign-in required.")
+                        }
                     }
                 }
             }
+        }
+
+        /// Login window only: a page request proved the person is signed in.
+        /// Mint the CLI's own pair instead of copying the page's.
+        private func startDedicatedMint(in webView: WKWebView, authorization: String) {
+            guard !recoveryMode, !mintFailed, !didStartAccountRecovery, !didCapture else { return }
+            guard let claims = PlaudWebCapturePolicy.workspaceClaims(authorization: authorization) else {
+                fallBackToPageCapture("workspace_missing")
+                return
+            }
+            runAccountSessionRecovery(in: webView, workspaceID: claims.wid, domain: baseURLString() ?? "")
+        }
+
+        private func fallBackToPageCapture(_ reason: String) {
+            guard !recoveryMode, !mintFailed, !didCapture else { return }
+            mintFailed = true
+            latestCaptureIsMint = false
+            onStatus("전용 연결 발급에 실패해(\(reason)) 웹 로그인 정보로 연결합니다.")
+            emitIfComplete()
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -406,6 +462,9 @@ struct PlaudWebLoginView: NSViewRepresentable {
             latestHeaders.removeAll()
             latestURL = nil
             didStartAccountRecovery = false
+            mintFailed = false
+            latestCaptureIsMint = false
+            latestAccountSessionExpiry = nil
         }
 
         func dispose() {
@@ -503,9 +562,15 @@ struct PlaudWebLoginView: NSViewRepresentable {
             }
             guard captureEpoch.accepts(body["generation"] as? String) else { return }
             if body["kind"] as? String == "recoveryStatus" {
-                guard recoveryMode, !didCapture else { return }
+                guard !didCapture else { return }
                 let state = body["status"] as? String ?? "failed"
                 let detail = body["detail"] as? String ?? ""
+                if !recoveryMode {
+                    if ["needsLogin", "failed", "deferred"].contains(state) {
+                        fallBackToPageCapture(detail.isEmpty ? state : detail)
+                    }
+                    return
+                }
                 if state == "needsLogin" {
                     onStatus("Plaud account sign-in required.")
                 } else if state == "failed" || state == "deferred" {
@@ -515,14 +580,21 @@ struct PlaudWebLoginView: NSViewRepresentable {
                 }
                 return
             }
-            guard PlaudWebCapturePolicy.accepts(kind: body["kind"] as? String,
-                                                recoveryMode: recoveryMode),
+            let kind = body["kind"] as? String
+            let isMint = kind == "recoveryCapture"
+            guard PlaudWebCapturePolicy.accepts(kind: kind, recoveryMode: recoveryMode),
                   !didCapture,
                   let urlString = body["url"] as? String,
                   let capturedURL = PlaudWebCapturePolicy.trustedAPIURL(urlString)
             else { return }
-            if recoveryMode, (body["workspaceList"] as? String)?.isEmpty != false {
-                onStatus("Plaud silent recovery failed: fresh workspace pair missing")
+            // Once the CLI's own pair is in hand, page traffic is noise.
+            if !isMint, latestCaptureIsMint { return }
+            if isMint, (body["workspaceList"] as? String)?.isEmpty != false {
+                if recoveryMode {
+                    onStatus("Plaud silent recovery failed: fresh workspace pair missing")
+                } else {
+                    fallBackToPageCapture("workspace_pair_missing")
+                }
                 return
             }
             guard let headers = body["headers"] as? [String: Any] else { return }
@@ -556,7 +628,14 @@ struct PlaudWebLoginView: NSViewRepresentable {
             }
             cookieReadAttempts = 0
             workspaceReadAttempts = 0
-            emitIfComplete()
+            latestCaptureIsMint = isMint
+            if isMint || PlaudWebCapturePolicy.pageCaptureCompletesLogin(
+                recoveryMode: recoveryMode, mintFailed: mintFailed
+            ) {
+                emitIfComplete()
+            } else {
+                startDedicatedMint(in: sourceWebView, authorization: authorization)
+            }
         }
 
         private func header(_ key: String) -> String? {
@@ -582,6 +661,8 @@ struct PlaudWebLoginView: NSViewRepresentable {
 
             isEmitting = true
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self, weak webView] cookies in
+                // Only the expiry crosses over; pld_ut/pld_urt values stay in WebKit.
+                let accountSessionExpiry = PlaudWebCapturePolicy.accountSessionExpiry(cookies)
                 let cookieLine = cookies
                     .filter {
                         let name = $0.name.lowercased()
@@ -595,6 +676,7 @@ struct PlaudWebLoginView: NSViewRepresentable {
 
                 DispatchQueue.main.async {
                     guard let self, let webView, self.isCurrent(epoch, in: webView, assembly: assembly) else { return }
+                    self.latestAccountSessionExpiry = accountSessionExpiry
                     if cookieLine.isEmpty && self.cookieReadAttempts < 6 {
                         self.cookieReadAttempts += 1
                         self.isEmitting = false
@@ -830,7 +912,9 @@ struct PlaudWebLoginView: NSViewRepresentable {
                     origin: header("origin"),
                     referer: header("referer"),
                     timezone: header("timezone"),
-                    workspaceList: workspaceList
+                    workspaceList: workspaceList,
+                    credentialSource: latestCaptureIsMint ? "app_mint" : "web_page",
+                    accountSessionExpiresAt: latestAccountSessionExpiry
                 )
             )
         }

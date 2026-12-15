@@ -23,6 +23,16 @@ struct AuthStatus: Codable, Equatable {
     /// When the *refresh* token itself dies (epoch s) — the re-bootstrap horizon.
     var refreshExpiresAt: Int?
     var detail: String
+    /// The app's Plaud login (fixed 30-day account session):
+    /// valid | expiring | expired | unknown | missing. Older CLIs omit these.
+    var accountSessionState: String? = nil
+    var accountSessionExpiresAt: Int? = nil
+    /// app_mint | web_page | browser_import | curl | legacy
+    var credentialSource: String? = nil
+    /// Sign in again before the account session runs out.
+    var reauthRecommended: Bool? = nil
+    /// The renewal family nears its fixed end while the login can still mint.
+    var proactiveMintDue: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case configured
@@ -39,6 +49,11 @@ struct AuthStatus: Codable, Equatable {
         case autoRefresh = "auto_refresh"
         case refreshExpiresAt = "refresh_expires_at"
         case detail
+        case accountSessionState = "account_session_state"
+        case accountSessionExpiresAt = "account_session_expires_at"
+        case credentialSource = "credential_source"
+        case reauthRecommended = "reauth_recommended"
+        case proactiveMintDue = "proactive_mint_due"
     }
 
     /// True when the CLI can renew the token headlessly (no browser needed).
@@ -242,6 +257,10 @@ final class FileStore: ObservableObject {
     var authPromptedGeneration: Int?
     var authRecoveryRetryAfter: Date?
     var authStatusRequestID: UInt64 = 0
+    /// Refresh-family end we already tried to replace with a proactive mint.
+    var proactiveMintHorizon: Int?
+    /// Last time the app login's horizon (`pld_urt` expiry) was reported.
+    var accountSessionReportedAt: Date?
 
     private var lastSyncAttempt: Date?
     private var cacheSyncRetryAfter: Date?
@@ -730,6 +749,7 @@ final class FileStore: ObservableObject {
     }
 
     func refreshAuth(live: Bool = false) async {
+        await reportAccountSessionHorizonIfNeeded()
         authStatusRequestID &+= 1
         let requestID = authStatusRequestID
         var args = ["auth", "--json"]

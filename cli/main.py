@@ -473,13 +473,15 @@ def sync() -> None:
     cfg = load_config()
     storage = Storage()
     now = int(time.time())
+    known_active = storage.active_file_ids()
+    listed: dict[int, set[str]] = {0: set(), 1: set()}
     with PlaudClient(cfg) as client:
         folders = client.list_folders()
         storage.replace_folders(folders, now=now)
 
         for is_trash in (0, 1):
             skip = 0
-            seen = set()
+            seen = listed[is_trash]
             while True:
                 page = client.list_files(limit=2000, skip=skip, is_trash=is_trash)
                 if not page.items:
@@ -495,11 +497,16 @@ def sync() -> None:
                 if page.total <= 0 and len(page.items) < 2000:
                     break
 
+    new_ids = listed[0] - known_active
     console.print(
-        f"[green]synced[/green] folders={len(folders)} -> {DEFAULT_DB}\n"
-        "Run [bold]plaud sync-content[/bold] (or click Backfill in the app) "
-        "to populate transcripts/summaries + folder assignments."
+        f"[green]synced[/green] recordings={len(listed[0])} new={len(new_ids)} "
+        f"trash={len(listed[1])} folders={len(folders)} -> {DEFAULT_DB}"
     )
+    if new_ids:
+        console.print(
+            "Run [bold]plaud sync-content[/bold] (or click Backfill in the app) "
+            "to fetch transcripts/summaries for the new recordings."
+        )
 
 
 @safe_command(name="sync-content")
@@ -885,11 +892,37 @@ def auth_cmd(
             "expiring": "[yellow]on — refresh token expiring soon, re-bootstrap recommended[/yellow]",
             "expired": "[red]off — refresh token expired, re-bootstrap needed[/red]",
             "not_bootstrapped": "[dim]off — not bootstrapped[/dim]",
+            "rejected": "[red]off — Plaud rejected the refresh token; renewal stopped[/red]",
         }.get(st.auto_refresh, st.auto_refresh)
         console.print(f"  auto-refresh: {auto_label}")
         if st.refresh_expires_at:
             rexp = datetime.fromtimestamp(st.refresh_expires_at).strftime("%Y-%m-%d %H:%M")
-            console.print(f"  refresh token expires: {rexp}")
+            console.print(f"  refresh token expires: {rexp}  (fixed end of this renewal family)")
+    source_label = {
+        "app_mint": "app login (the CLI's own renewal)",
+        "web_page": "app login (shared with the web page)",
+        "browser_import": "borrowed from a browser tab — temporary",
+        "curl": "copied request — no renewal",
+    }.get(st.credential_source)
+    if source_label:
+        console.print(f"  source:    {source_label}")
+    session_label = {
+        "valid": "[green]signed in[/green]",
+        "expiring": "[yellow]ends soon — sign in again in the app[/yellow]",
+        "expired": "[red]ended — sign in again in the app[/red]",
+        "missing": "[red]not signed in — sign in once in the app[/red]",
+    }.get(st.account_session_state)
+    if session_label:
+        line = f"  app login: {session_label}"
+        if st.account_session_expires_at:
+            end = datetime.fromtimestamp(st.account_session_expires_at).strftime("%Y-%m-%d %H:%M")
+            line += f"  (ends {end})"
+        console.print(line)
+    if st.proactive_mint_due:
+        console.print(
+            "  [yellow]renewal family ends within 3 days — the app will mint a new one "
+            "from its login session[/yellow]"
+        )
     if st.state in ("expired", "expiring", "unconfigured"):
         if st.auto_refresh == "ready":
             console.print(
@@ -906,6 +939,105 @@ def auth_cmd(
             "  [dim]enable headless renewal (one-time): log in once via the app's "
             "Embedded Web Login, or run: uv run plaud ws-bootstrap[/dim]"
         )
+
+
+@safe_command(name="hotwords-diff")
+def hotwords_diff_cmd(
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Preview the glossary against Plaud 4.0 Hotwords — writes nothing.
+
+    Lists confirmed glossary spellings Plaud's transcription vocabulary is
+    missing, the ones it already has, and Plaud hotwords the glossary lacks.
+    """
+    from core.glossary import glossary_path, read_glossary
+    from core.hotwords import diff, fetch_plaud_hotwords, parse_confirmed_entries
+
+    path = glossary_path()
+    if path is None or not path.exists():
+        result = {"status": "no_glossary", "detail": "glossary note not found (설정 › 용어집)"}
+    else:
+        entries = parse_confirmed_entries(read_glossary(path))
+        with PlaudClient(load_config()) as client:
+            if client.api_version != "v4":
+                result = {"status": "unsupported", "detail": "Hotwords need a Plaud 4.0 account"}
+            else:
+                report = diff(entries, fetch_plaud_hotwords(client))
+                result = {"status": "ok", "entries": len(entries), **report.as_dict()}
+    if json_out:
+        _emit_json(result)
+        return
+    if result["status"] != "ok":
+        console.print(f"[yellow]{result['status']}[/yellow] — {result['detail']}")
+        raise typer.Exit(1)
+
+    def pair(item: dict) -> str:
+        return (
+            f"{item['replaced_word']} → {item['word']}" if item["replaced_word"] else item["word"]
+        )
+
+    console.print(f"용어집 확정 항목 {result['entries']}개 · Plaud에 쓰지 않는 미리보기")
+    console.print(f"\n[bold]Plaud에 없음 ({len(result['to_add'])})[/bold]")
+    for item in result["to_add"]:
+        console.print(f"  + {pair(item)}")
+    console.print(f"\n[bold]이미 있음 ({len(result['matched'])})[/bold]")
+    for item in result["matched"]:
+        console.print(f"  = {pair(item)}")
+    console.print(f"\n[bold]Plaud에만 있음 ({len(result['plaud_only'])})[/bold]")
+    for item in result["plaud_only"]:
+        console.print(f"  ? {pair(item)}  (교정 {item['correction_count']}회)")
+
+
+@safe_command(name="auth-session")
+def auth_session_cmd(
+    expires_at: int = typer.Option(
+        None, "--expires-at", help="epoch seconds when the app's Plaud login session ends"
+    ),
+    missing: bool = typer.Option(
+        False, "--missing", help="the app holds no Plaud login session at all"
+    ),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Record when the app's Plaud login (account session) ends — app bridge.
+
+    The app reads its own `pld_urt` cookie expiry (never the cookie) and
+    reports it here, so `plaud auth` can warn before the fixed 30-day login
+    runs out. Only metadata is written; tokens and rejection memos stay as is.
+    """
+    from core.auth_status import ACCOUNT_SESSION_MISSING
+    from core.config import resolve_env_path
+    from core.secret_store import CredentialStoreError, update_credential_values
+    from core.ws_refresh import _normalize_epoch_seconds
+
+    if missing == (expires_at is not None):
+        result = {
+            "status": "invalid_payload",
+            "detail": "pass exactly one of --expires-at / --missing",
+        }
+    else:
+        value = ACCOUNT_SESSION_MISSING if missing else _normalize_epoch_seconds(expires_at)
+        if value is None:
+            result = {
+                "status": "invalid_payload",
+                "detail": "--expires-at must be a positive epoch",
+            }
+        else:
+            try:
+                update_credential_values(
+                    {"PLAUD_ACCOUNT_SESSION_EXPIRES_AT": str(value)},
+                    resolve_env_path(),
+                    retire_auth_rejection=False,
+                )
+                result = {"status": "ok", "account_session_expires_at": value}
+            except (OSError, CredentialStoreError) as exc:
+                result = {"status": "write_failed", "detail": str(exc)}
+    if json_out:
+        _emit_json(result)
+        return
+    if result["status"] != "ok":
+        console.print(f"[red]{result['status']}[/red] — {result['detail']}")
+        raise typer.Exit(1)
+    console.print("[green]recorded[/green] app login session horizon")
 
 
 @safe_command(name="refresh-auth")

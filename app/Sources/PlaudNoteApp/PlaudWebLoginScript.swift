@@ -72,13 +72,22 @@ let plaudAuthCaptureScript = #"""
 })();
 """#
 
-/// Runs only for the transient, hidden recovery WebView.
+/// Mints a workspace pair that belongs to the CLI alone.
 ///
-/// This mirrors Plaud Web's own account-session fallback: a rejected rotating
-/// workspace refresh token is replaced through the still-live HttpOnly account
-/// session.  The account cookies never cross the WebKit boundary; only the new
-/// workspace access/refresh pair is posted to native code and mirrored into the
-/// exact namespaced localStorage entry.
+/// Runs in the hidden recovery WebView and, right after a person signs in, in
+/// the login window. It does what Plaud Web does when its own refresh fails:
+/// asks for a fresh pair through the HttpOnly account session
+/// (`/user-app/auth/workspace/token/{wid}`). The account cookies never cross
+/// the WebKit boundary; only the new pair is posted to native code.
+///
+/// The pair is NOT written back into the page's storage. Plaud 4.0 rotates
+/// refresh tokens and retires a family when a stale member is reused, so a
+/// page and the CLI sharing one family cancel each other (the -420 of
+/// 2026-12-13). The page keeps its own family; the CLI gets this one.
+///
+/// `expectedWorkspaceId` / `expectedDomain` (callAsyncJavaScript arguments)
+/// come from the signed-in request native code just saw; empty means "read
+/// the page's session store" (silent recovery).
 let plaudAccountSessionRecoveryScript = #"""
 (async () => {
   const bridge = window.webkit && window.webkit.messageHandlers
@@ -141,7 +150,9 @@ let plaudAccountSessionRecoveryScript = #"""
     const isV4 = !!(sessionTokens && typeof sessionTokens === "object"
       && sessionTokens.byWsId && typeof sessionTokens.byWsId === "object");
     const userId = scalar(parseStored(localStorage.getItem("pld_userId")));
-    if (!userId && !isV4) throw new Error("account_session_missing");
+    const hintedWorkspace = typeof expectedWorkspaceId === "string" ? expectedWorkspaceId.trim() : "";
+    const hintedDomain = typeof expectedDomain === "string" ? expectedDomain.trim() : "";
+    if (!userId && !isV4 && !hintedWorkspace) throw new Error("account_session_missing");
 
     const listKey = `pld_${userId}:workspaceList`;
     const rawList = isV4
@@ -150,9 +161,9 @@ let plaudAccountSessionRecoveryScript = #"""
     const workspaceList = Array.isArray(rawList)
       ? rawList
       : (rawList && typeof rawList === "object" ? [rawList] : []);
-    let workspaceId = isV4
+    let workspaceId = hintedWorkspace || (isV4
       ? scalar(sessionWorkspace && sessionWorkspace.currentId)
-      : scalar(parseStored(localStorage.getItem(`pld_${userId}:currentWorkspaceId`)));
+      : scalar(parseStored(localStorage.getItem(`pld_${userId}:currentWorkspaceId`))));
     if (!workspaceId && workspaceList.length === 1) {
       workspaceId = String(
         workspaceList[0].workspaceId ?? workspaceList[0].workspace_id ?? ""
@@ -163,16 +174,16 @@ let plaudAccountSessionRecoveryScript = #"""
     let index = workspaceList.findIndex((entry) => String(
       entry && (entry.workspaceId ?? entry.workspace_id ?? "")
     ) === workspaceId);
-    if (index < 0) throw new Error("workspace_missing");
-    const current = workspaceList[index] || {};
+    if (index < 0 && !hintedWorkspace) throw new Error("workspace_missing");
+    const current = (index >= 0 && workspaceList[index]) || {};
     // 4.0 sends `pld_DEVICE_ID` as x-device-id; 3.x used `pld_USER_TAG`.
     const deviceId = scalar(parseStored(localStorage.getItem("pld_DEVICE_ID")))
       || scalar(parseStored(localStorage.getItem("pld_USER_TAG")));
     if (!deviceId) throw new Error("device_id_missing");
 
     let domain = normalizeDomain(
-      current.domain ?? current.apiDomain ?? current.api_domain
-      ?? scalar(parseStored(localStorage.getItem("pld_plaud_user_api_domain")))
+      hintedDomain || current.domain || current.apiDomain || current.api_domain
+      || scalar(parseStored(localStorage.getItem("pld_plaud_user_api_domain")))
     );
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Seoul";
     const commonHeaders = {
@@ -182,6 +193,7 @@ let plaudAccountSessionRecoveryScript = #"""
       "app-platform": "web",
       "edit-from": "web",
       "timezone": timezone,
+      "x-timezone-iana": timezone,
       "x-device-id": deviceId
     };
 
@@ -267,22 +279,7 @@ let plaudAccountSessionRecoveryScript = #"""
     delete next.refresh_expires_in;
     delete next.refreshExpiresIn;
     delete next.refresh_token;
-    if (isV4) {
-      // Mirror the rotated pair into 4.0's own shape so the page keeps working.
-      const store = parseStored(localStorage.getItem("pld_session.tokens")) || {};
-      store.byWsId = store.byWsId && typeof store.byWsId === "object" ? store.byWsId : {};
-      store.byWsId[workspaceId] = Object.assign({}, store.byWsId[workspaceId] || {}, {
-        token: accessToken.trim(),
-        tokenType: "Bearer",
-        expiresAt: next.expiresAt,
-        refreshToken: refreshToken.trim(),
-        refreshExpiresAt: next.refreshExpiresAt
-      });
-      localStorage.setItem("pld_session.tokens", JSON.stringify(store));
-    } else {
-      workspaceList[index] = next;
-      localStorage.setItem(listKey, JSON.stringify(workspaceList));
-    }
+    // Deliberately not mirrored into the page's storage (see above).
 
     bridge.postMessage({
       kind: "recoveryCapture", generation: captureGeneration,
@@ -295,7 +292,8 @@ let plaudAccountSessionRecoveryScript = #"""
         "edit-from": "web",
         "timezone": timezone
       },
-      workspaceList: JSON.stringify([next])
+      workspaceList: JSON.stringify([next]),
+      credentialSource: "app_mint"
     });
     status("ok", "Plaud account session issued a fresh workspace credential.");
     return { status: "ok" };

@@ -145,7 +145,21 @@ class PlaudClient(PlaudV4Mixin):
 
     # ---------- core requests ----------
 
+    # Workspace-scoped 4.0 routes. Plaud Web 4.0 names the workspace on every
+    # such request (X-Scope-*) and sends the IANA zone under a new header.
+    _V4_SCOPED_PREFIXES = ("/file-app/v4", "/search-app/v4")
+
+    def _scope_headers(self, path: str) -> dict[str, str]:
+        if not path.startswith(self._V4_SCOPED_PREFIXES):
+            return {}
+        headers = {"X-Timezone-IANA": self._config.timezone}
+        if wid := self._workspace_id():
+            headers.update({"X-Scope-Type": "workspace", "X-Scope-Id": wid})
+        return headers
+
     def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        if scope := self._scope_headers(path):
+            kwargs["headers"] = {**scope, **(kwargs.get("headers") or {})}
         try:
             resp = self._client.request(method, path, **kwargs)
             resp.raise_for_status()

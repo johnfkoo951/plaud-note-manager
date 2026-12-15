@@ -165,6 +165,49 @@ def _normalize_epoch_seconds(value: object) -> int | None:
     return n
 
 
+def refresh_token_horizon(refresh_token: str | None) -> int | None:
+    """The fixed end of a workspace refresh family, read from the token itself.
+
+    Plaud 4.0 refresh tokens are JWTs. Each refresh hands back a new one (new
+    jti/iat) but the same ``exp`` — the family ends on a fixed date no matter
+    how often it is renewed (measured 2026-12-15). So the token's own ``exp``
+    outranks any relative ``refresh_expires_in``; 3.x opaque tokens give None.
+    """
+    claims = _decode_jwt_payload(_strip_bearer(refresh_token or "")) or {}
+    return _normalize_epoch_seconds(claims.get("exp"))
+
+
+# Where the stored credential came from (PLAUD_CREDENTIAL_SOURCE). Only an
+# `app_mint` pair is the CLI's own refresh family; the others share a family
+# with a browser tab or carry no refresh token at all.
+SOURCE_APP_MINT = "app_mint"  # minted for the CLI from the app's account session
+SOURCE_WEB_PAGE = "web_page"  # copied out of a web page's own storage (legacy)
+SOURCE_BROWSER = "browser_import"  # Chrome/cmux harvest or a pasted export
+SOURCE_CURL = "curl"  # access token only, from a copied request
+CREDENTIAL_SOURCES = (SOURCE_APP_MINT, SOURCE_WEB_PAGE, SOURCE_BROWSER, SOURCE_CURL)
+
+
+def workspace_request_headers(values: Mapping[str, str], workspace_id: str) -> dict[str, str]:
+    """The headers Plaud Web 4.0 puts on every workspace-scoped request.
+
+    The 4.0 web client (`plaud-web/`, Dec 2026) sends X-Scope-Type/X-Scope-Id,
+    the device id and the IANA zone next to the bearer token. The server
+    accepted refreshes without them on 2026-12-15; sending them keeps the CLI
+    indistinguishable from the web if that check is ever enforced.
+    """
+    headers = {
+        "app-platform": _env_value(values, "PLAUD_APP_PLATFORM") or "web",
+        "edit-from": _env_value(values, "PLAUD_EDIT_FROM") or "web",
+        "app-language": _env_value(values, "PLAUD_APP_LANGUAGE") or "en",
+        "X-Timezone-IANA": _env_value(values, "PLAUD_TIMEZONE") or "Asia/Seoul",
+        "X-Scope-Type": "workspace",
+        "X-Scope-Id": workspace_id,
+    }
+    if device_id := _env_value(values, "PLAUD_X_DEVICE_ID"):
+        headers["x-device-id"] = device_id
+    return headers
+
+
 def workspace_refresh_is_armed(values: Mapping[str, str], *, now: int | None = None) -> bool:
     """Return whether the stored renewal belongs to the current access token.
 
@@ -256,7 +299,9 @@ def parse_workspace_list(text: str) -> list[WorkspaceBootstrap]:
             WorkspaceBootstrap(
                 workspace_id=str(wid),
                 refresh_token=str(token),
-                refresh_expires_at=_normalize_epoch_seconds(expires),
+                refresh_expires_at=(
+                    refresh_token_horizon(str(token)) or _normalize_epoch_seconds(expires)
+                ),
                 domain=str(domain) if domain else None,
             )
         )
@@ -351,7 +396,12 @@ def credential_env_updates(
 
 
 def _call_workspace_refresh(
-    *, base_url: str, workspace_id: str, refresh_token: str, timeout: float = 15.0
+    *,
+    base_url: str,
+    workspace_id: str,
+    refresh_token: str,
+    timeout: float = 15.0,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> RefreshResult:
     """POST the workspace refresh and return the server's rotated credentials.
 
@@ -359,9 +409,9 @@ def _call_workspace_refresh(
     business status (e.g. an invalid / expired refresh token).
     """
     url = f"{base_url.rstrip('/')}/user-app/auth/workspace/refresh/{workspace_id}"
-    resp = httpx.post(
-        url, json={}, headers={"Authorization": f"bearer {refresh_token}"}, timeout=timeout
-    )
+    headers = dict(extra_headers or {})
+    headers["Authorization"] = f"bearer {refresh_token}"
+    resp = httpx.post(url, json={}, headers=headers, timeout=timeout)
     resp.raise_for_status()
     body = resp.json()
     if body.get("status") not in (0, "0"):
@@ -386,6 +436,7 @@ def apply_refresh_result(
     workspace_id: str | None = None,
     base_url: str | None = None,
     refresh_expires_at_hint: int | None = None,
+    credential_source: str | None = None,
 ) -> RefreshOutcome:
     """Persist a successful refresh atomically and report what happened.
 
@@ -406,6 +457,7 @@ def apply_refresh_result(
                     workspace_id=workspace_id,
                     base_url=base_url,
                     refresh_expires_at_hint=refresh_expires_at_hint,
+                    credential_source=credential_source,
                 )
         except CredentialStoreError as exc:
             return RefreshOutcome("write_failed", str(exc))
@@ -441,8 +493,16 @@ def apply_refresh_result(
         updates["PLAUD_WORKSPACE_ID"] = workspace_id
     if base_url:
         updates["PLAUD_BASE_URL"] = base_url
-    if result.refresh_expires_in is not None:
-        refresh_expires_at: int | None = now + result.refresh_expires_in
+    if credential_source:
+        updates["PLAUD_CREDENTIAL_SOURCE"] = credential_source
+    jwt_horizon = refresh_token_horizon(result.refresh_token)
+    if jwt_horizon is not None:
+        # A 4.0 family keeps the exp it was minted with; a relative TTL from
+        # the response must not push that fixed end date later.
+        refresh_expires_at: int | None = jwt_horizon
+        updates["PLAUD_WS_REFRESH_EXPIRES_AT"] = str(jwt_horizon)
+    elif result.refresh_expires_in is not None:
+        refresh_expires_at = now + result.refresh_expires_in
         updates["PLAUD_WS_REFRESH_EXPIRES_AT"] = str(refresh_expires_at)
     elif workspace_id is not None:
         refresh_expires_at = refresh_expires_at_hint
@@ -528,7 +588,10 @@ def _refresh_workspace_token_locked(
     base_url = _env_value(values, "PLAUD_BASE_URL") or "https://api-apne1.plaud.ai"
     try:
         result = _call_workspace_refresh(
-            base_url=base_url, workspace_id=workspace_id, refresh_token=refresh_token
+            base_url=base_url,
+            workspace_id=workspace_id,
+            refresh_token=refresh_token,
+            extra_headers=workspace_request_headers(values, workspace_id),
         )
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
@@ -646,7 +709,11 @@ def ensure_fresh_token(
 
 
 def bootstrap_workspace(
-    text: str, *, env_path: Path | None = None, now: int | None = None
+    text: str,
+    *,
+    env_path: Path | None = None,
+    now: int | None = None,
+    credential_source: str = SOURCE_BROWSER,
 ) -> RefreshOutcome:
     """One-time arm of headless refresh from a workspaceList export.
 
@@ -690,6 +757,7 @@ def bootstrap_workspace(
                     base_url=base_url,
                     workspace_id=entry.workspace_id,
                     refresh_token=entry.refresh_token,
+                    extra_headers=workspace_request_headers(values, entry.workspace_id),
                 )
             except httpx.HTTPStatusError as exc:
                 status = "rejected" if exc.response.status_code in (401, 403) else "unreachable"
@@ -721,6 +789,7 @@ def bootstrap_workspace(
                 workspace_id=entry.workspace_id,
                 base_url=base_url,
                 refresh_expires_at_hint=entry.refresh_expires_at,
+                credential_source=credential_source,
             )
     except (OSError, CredentialStoreError) as exc:
         return RefreshOutcome("write_failed", f"could not persist credentials: {exc}")

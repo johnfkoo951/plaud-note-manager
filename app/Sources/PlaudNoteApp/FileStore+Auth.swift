@@ -1,4 +1,5 @@
 import Foundation
+import WebKit
 
 private struct WebAuthResult: Decodable {
     var status: String
@@ -31,6 +32,14 @@ extension FileStore {
         // Passive status polls cannot tear down an in-flight recovery or race
         // a cURL/Web Login write. Only terminal recovery events change phase.
         guard !interactiveLoginActive, authRecoveryPhase == .idle, !refreshingWorkspaceToken, !refreshingAuth else { return }
+        if AuthRecoveryPolicy.shouldMintProactively(status, attemptedHorizon: proactiveMintHorizon),
+           ProcessInfo.processInfo.environment["PLAUD_AUTO_REFRESH"] != "0" {
+            // The renewal family ends on a fixed date; mint the next one from
+            // the app login while it still can, not after the cliff.
+            proactiveMintHorizon = status.refreshExpiresAt
+            beginSilentWebRecovery()
+            return
+        }
         guard AuthRecoveryPolicy.shouldAttempt(status) else {
             if status.state == "valid", status.autoRefreshReady {
                 selfHealCredentialIssuedAt = nil
@@ -155,6 +164,24 @@ extension FileStore {
         authRecoveryStatus = "Recovering from the saved Plaud account session…"
         authRecoveryRequestID &+= 1
         authRecoveryPhase = .webSession
+    }
+
+    /// Tell the CLI when the app's Plaud login ends, so `plaud auth` and the
+    /// toolbar can warn before the fixed 30-day session runs out. Reads only
+    /// the `pld_urt` cookie's expiry from the login WebView's store; the
+    /// cookie value never leaves WebKit. At most every six hours.
+    func reportAccountSessionHorizonIfNeeded() async {
+        if let last = accountSessionReportedAt, Date().timeIntervalSince(last) < 6 * 3600 { return }
+        guard !interactiveLoginActive, authRecoveryPhase == .idle else { return }
+        accountSessionReportedAt = Date()
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let args: [String]
+        if let expiry = PlaudWebCapturePolicy.accountSessionExpiry(cookies) {
+            args = ["auth-session", "--expires-at", String(expiry), "--json"]
+        } else {
+            args = ["auth-session", "--missing", "--json"]
+        }
+        _ = await runPlaudOutput(args: args, timeout: 20, showError: false)
     }
 
     /// Claim exactly one capture and unmount WebKit before Keychain is written.

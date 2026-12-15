@@ -18,6 +18,12 @@ struct PlaudWebAuthCapture: Codable, Equatable {
     /// workspace *refresh* token, which the CLI stores so it can renew the
     /// 24h token headlessly — the reason embedded login beats cURL import.
     var workspaceList: String?
+    /// `app_mint` when the pair was minted for the CLI from the app's account
+    /// session; `web_page` when it is the page's own pair (legacy fallback).
+    var credentialSource: String? = nil
+    /// When the app's Plaud account session (`pld_urt`) ends, epoch seconds.
+    /// The cookie itself never leaves WebKit — only its expiry.
+    var accountSessionExpiresAt: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case authorization
@@ -33,5 +39,7 @@ struct PlaudWebAuthCapture: Codable, Equatable {
         case referer
         case timezone
         case workspaceList = "workspace_list"
+        case credentialSource = "credential_source"
+        case accountSessionExpiresAt = "account_session_expires_at"
     }
 }

@@ -284,7 +284,10 @@ private struct AuthStatusIndicator: View {
     private var presentation: AuthIndicatorStatus {
         AuthIndicatorStatus(accessState: store.auth?.state,
                             autoRefresh: store.auth?.autoRefresh,
-                            liveState: store.auth?.liveState, liveOK: store.auth?.liveOK)
+                            liveState: store.auth?.liveState, liveOK: store.auth?.liveOK,
+                            accountSessionState: store.auth?.accountSessionState,
+                            accountDaysLeft: AuthRecoveryPolicy.accountSessionDaysLeft(store.auth),
+                            reauthRecommended: store.auth?.reauthRecommended == true)
     }
     private var indicatorColor: Color { presentation.hasWarning ? .orange : style.color }
 
@@ -313,6 +316,7 @@ private struct AuthStatusIndicator: View {
             parts.append("\(warning) — 현재 로그인은 사용할 수 있지만 만료 후 유지되지 않을 수 있습니다")
         }
         if presentation.networkUnavailable { parts.append("네트워크 연결 불가 — 인증 거부가 아닙니다") }
+        if let reauth = presentation.reauthLabel { parts.append("\(reauth) — 앱에서 다시 로그인하면 자동 갱신이 이어집니다") }
         return parts.joined(separator: " · ")
     }
 
@@ -372,6 +376,12 @@ private struct AuthStatusIndicator: View {
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if presentation.reauthLabel != nil {
+                        Text("앱의 Plaud 로그인은 30일마다 끝납니다. 끝나기 전에 다시 로그인하면 자동 갱신이 끊기지 않습니다.")
+                            .font(AppUI.metaFont)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if presentation.networkUnavailable {
                         Text("네트워크 응답을 받지 못했습니다. 연결을 복구한 뒤 다시 확인해주세요.")
                             .font(AppUI.metaFont)
@@ -397,6 +407,15 @@ private struct AuthStatusIndicator: View {
                     }
                     if auth.autoRefresh != nil {
                         detailRow("Auto-refresh", autoRefreshText(auth))
+                    }
+                    if auth.refreshExpiresAt != nil {
+                        detailRow("갱신 계열 만료", formatAuthEpoch(auth.refreshExpiresAt))
+                    }
+                    if auth.accountSessionState != nil {
+                        detailRow("앱 로그인", presentation.accountSessionLabel)
+                    }
+                    if let end = auth.accountSessionExpiresAt {
+                        detailRow("앱 로그인 만료", formatAuthEpoch(end))
                     }
                 }
             } else {

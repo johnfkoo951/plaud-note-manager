@@ -17,6 +17,23 @@ enum AuthRecoveryPolicy {
 
     static let retryDelay: TimeInterval = 300
 
+    /// Plaud 4.0 refresh families end on a fixed date. Mint a fresh one from
+    /// the account session before that — once per family end, so a server
+    /// that hands back the same end does not cause a mint loop.
+    static func shouldMintProactively(_ status: AuthStatus, attemptedHorizon: Int?) -> Bool {
+        guard status.configured, status.proactiveMintDue == true,
+              ["valid", "expiring"].contains(status.state),
+              let horizon = status.refreshExpiresAt else { return false }
+        return attemptedHorizon != horizon
+    }
+
+    /// Whole days until the app login ends (0 on the last day); nil if unknown.
+    static func accountSessionDaysLeft(_ status: AuthStatus?, now: Date = Date()) -> Int? {
+        guard let end = status?.accountSessionExpiresAt else { return nil }
+        let seconds = TimeInterval(end) - now.timeIntervalSince1970
+        return seconds <= 0 ? 0 : Int(seconds / 86_400)
+    }
+
     static func shouldPromptForMissingSession(
         _ status: AuthStatus, missingGeneration: Int?, promptedGeneration: Int?
     ) -> Bool {

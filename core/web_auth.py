@@ -18,7 +18,13 @@ from .secret_store import (
     load_credential_values,
     update_credential_values,
 )
-from .ws_refresh import credential_env_updates
+from .ws_refresh import (
+    CREDENTIAL_SOURCES,
+    SOURCE_APP_MINT,
+    SOURCE_WEB_PAGE,
+    _normalize_epoch_seconds,
+    credential_env_updates,
+)
 
 
 class WebAuthCapture(BaseModel):
@@ -61,6 +67,19 @@ class WebAuthCapture(BaseModel):
         default=None,
         validation_alias=AliasChoices("workspace_list", "workspaceList"),
     )
+    # `app_mint`: the app asked Plaud for a pair of the CLI's own (cookie mint
+    # on the app's account session). `web_page`: the pair the web page itself
+    # holds (legacy; the page keeps rotating it). Missing = legacy capture.
+    credential_source: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("credential_source", "credentialSource"),
+    )
+    # When the app's Plaud account session ends (`pld_urt` cookie expiry,
+    # epoch seconds). Metadata only — the cookie never leaves WebKit.
+    account_session_expires_at: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices("account_session_expires_at", "accountSessionExpiresAt"),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +117,8 @@ def _write_env(
     *,
     workspace_list_json: str | None = None,
     retire_auth_rejection: bool = True,
+    credential_source: str | None = None,
+    account_session_expires_at: int | None = None,
 ) -> tuple[bool, str]:
     """Atomically save one WebKit credential generation.
 
@@ -127,7 +148,12 @@ def _write_env(
             and captured_iat is not None
             and (stored_iat is None or captured_iat > stored_iat)
         )
-        replace_workspace_refresh = stored_generation_rejected or captured_generation_is_newer
+        # A pair minted for the CLI is a family of its own, validated just now:
+        # it replaces whatever was stored, even a refresh that still works.
+        dedicated_pair = credential_source == SOURCE_APP_MINT and bool(workspace_list_json)
+        replace_workspace_refresh = (
+            dedicated_pair or stored_generation_rejected or captured_generation_is_newer
+        )
         updates = credential_env_updates(
             values,
             env_path,
@@ -140,6 +166,11 @@ def _write_env(
             # not leave the conclusively dead refresh token marked as ready.
             updates["PLAUD_WS_REFRESH_TOKEN"] = None
             updates["PLAUD_WS_REFRESH_EXPIRES_AT"] = None
+        updates["PLAUD_CREDENTIAL_SOURCE"] = (
+            credential_source if credential_source in CREDENTIAL_SOURCES else SOURCE_WEB_PAGE
+        )
+        if account_session_expires_at:
+            updates["PLAUD_ACCOUNT_SESSION_EXPIRES_AT"] = str(account_session_expires_at)
         update_credential_values(
             updates,
             env_path,
@@ -317,6 +348,8 @@ def import_web_auth(
             env_path,
             workspace_list_json=workspace_list,
             retire_auth_rejection=status == "ok",
+            credential_source=_clean(parsed.credential_source),
+            account_session_expires_at=_normalize_epoch_seconds(parsed.account_session_expires_at),
         )
     except (OSError, CredentialStoreError) as exc:
         return WebAuthResult("write_failed", str(exc), cookie_captured=cookie is not None)

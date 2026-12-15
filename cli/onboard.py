@@ -170,6 +170,12 @@ def write_env(values: dict[str, str], env_path: Path, *, now: int | None = None)
 
     with credential_lock(env_path):
         updates = credential_env_updates(values, env_path, already_locked=True, now=now)
+        if "PLAUD_WS_REFRESH_TOKEN" in updates and updates["PLAUD_WS_REFRESH_TOKEN"] is None:
+            # The stored renewal did not survive the import: what is left is an
+            # access token from a copied request. A kept renewal keeps its source.
+            from core.ws_refresh import SOURCE_CURL
+
+            updates["PLAUD_CREDENTIAL_SOURCE"] = SOURCE_CURL
         update_credential_values(updates, env_path, already_locked=True)
     print(f"wrote {env_path}")
 

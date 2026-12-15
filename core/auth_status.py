@@ -50,12 +50,25 @@ class AuthStatus:
     live_state: str | None = None  # ok | rejected | unreachable | None = not checked
     live_ok: bool | None = None  # derived from live_state — never set directly
     # Headless-renewal readiness: ready | expiring | expired | disabled |
-    # not_bootstrapped | store_unavailable.
+    # not_bootstrapped | rejected | store_unavailable.
     # "expiring"/"expired" refer to the *refresh* token (re-bootstrap horizon),
     # not the 24h access token tracked by `state`.
     auto_refresh: str | None = None
     refresh_expires_at: int | None = None  # epoch seconds, if the server told us
     detail: str = ""
+    # The app's own Plaud login (a fixed 30-day account session, Plaud 4.0):
+    # valid | expiring | expired | unknown | missing. It is what lets the app
+    # mint a new workspace pair silently; once it ends a person must sign in.
+    account_session_state: str = "unknown"
+    account_session_expires_at: int | None = None
+    account_session_seconds_remaining: int | None = None
+    # app_mint | web_page | browser_import | curl | legacy (see core.ws_refresh)
+    credential_source: str = "legacy"
+    # Sign in again in the app before the account session runs out.
+    reauth_recommended: bool = False
+    # The refresh family is near its fixed end while the account session can
+    # still mint a new one: the app should mint now, not wait for the cliff.
+    proactive_mint_due: bool = False
 
     def __post_init__(self) -> None:
         # Keep live_ok derived so it can never disagree with live_state:
@@ -252,6 +265,7 @@ def auth_status(*, live: bool = False, now: int | None = None) -> AuthStatus:
             ) + "server rejected this token (re-run `plaud auth-recover --force`)"
 
     auto_refresh, refresh_expires_at = _auto_refresh_state(now)
+    lifecycle = _lifecycle_state(now, auto_refresh=auto_refresh, authorization=cfg.authorization)
 
     live_state: str | None = None
     if live and state != "expired":
@@ -285,10 +299,62 @@ def auth_status(*, live: bool = False, now: int | None = None) -> AuthStatus:
         seconds_remaining=remaining,
         remaining_human=_human_duration(remaining) if remaining is not None else None,
         live_state=live_state,
-        auto_refresh=auto_refresh,
+        auto_refresh=lifecycle.pop("auto_refresh"),
         refresh_expires_at=refresh_expires_at,
         detail=detail,
+        **lifecycle,
     )
+
+
+ACCOUNT_SESSION_WARN_WINDOW = 3 * 24 * 3600
+ACCOUNT_SESSION_MISSING = "missing"
+
+
+def _lifecycle_state(now: int, *, auto_refresh: str, authorization: str) -> dict:
+    """Account-session horizon, credential source and the two nudges derived
+    from them. Offline: reads the Keychain bundle only, never the network."""
+    from .config import resolve_env_path
+    from .secret_store import CredentialStoreError, load_credential_values
+    from .ws_refresh import CREDENTIAL_SOURCES, _normalize_epoch_seconds
+
+    out: dict = {"auto_refresh": auto_refresh}
+    try:
+        values = load_credential_values(resolve_env_path())
+    except CredentialStoreError:
+        return out
+
+    source = values.get("PLAUD_CREDENTIAL_SOURCE") or "legacy"
+    out["credential_source"] = source if source in CREDENTIAL_SOURCES else "legacy"
+
+    raw = (values.get("PLAUD_ACCOUNT_SESSION_EXPIRES_AT") or "").strip()
+    expires_at = _normalize_epoch_seconds(raw)
+    if raw == ACCOUNT_SESSION_MISSING:
+        session = "missing"
+    elif expires_at is None:
+        session = "unknown"
+    elif expires_at <= now:
+        session = "expired"
+    elif expires_at - now <= ACCOUNT_SESSION_WARN_WINDOW:
+        session = "expiring"
+    else:
+        session = "valid"
+    out["account_session_state"] = session
+    if expires_at is not None:
+        out["account_session_expires_at"] = expires_at
+        out["account_session_seconds_remaining"] = expires_at - now
+
+    # A refresh token disarmed after the server rejected it is not the same as
+    # never having been connected: the user should hear "renewal stopped".
+    if auto_refresh == "not_bootstrapped" and auth_rejected_at(authorization, scope="refresh"):
+        out["auto_refresh"] = "rejected"
+
+    out["reauth_recommended"] = session in ("expiring", "expired", "missing")
+    out["proactive_mint_due"] = out["auto_refresh"] == "expiring" and session in (
+        "valid",
+        "expiring",
+        "unknown",
+    )
+    return out
 
 
 def _auto_refresh_state(now: int) -> tuple[str, int | None]:
