@@ -376,6 +376,28 @@ HTTP 200 + `status: -1800907` ("Account migrated to 4.0")로 답한다. 인증 �
   `pld_session.workspace`(`{list:[{workspaceId, domain}], currentId}`)를 쓴다. x-device-id는 `pld_DEVICE_ID`. 워크스페이스 갱신 엔드포인트는 그대로.
 - **웹 셸**: `pld_vtag` 쿠키(httpOnly)가 `v4`면 `web-static.plaud.ai/plaud-web/`(React), 아니면 `plaud-web3/`(Vue). 웹 URL은 `/file/of_X`.
 
+#### 11.2.1 인증 수명주기 실측 (2026-12-15)
+
+- **토큰 세 겹**: 워크스페이스 접속 토큰 24h · 워크스페이스 갱신 토큰 계열 · 계정 세션(`pld_ut`/`pld_urt` httpOnly 쿠키).
+- **계정 세션은 로그인 후 30일 고정**: `refresh-user-token`으로 쿠키가 다시 설정돼도 만료 시각은 그대로다(앱 11-13 로그인 → 12-13 만료, Chrome 12-11 → 1-10).
+- **갱신 토큰은 회전하지만 `exp`는 고정**: 갱신마다 새 JWT(jti·iat 변경)가 오지만 `exp`는 계열을 만들 때 정해진 날(약 29일 뒤) 그대로. 자주 갱신해도 계열 수명은 늘지 않는다.
+- 4.0 토큰 JWT에는 `ver: 2`, `ut_sid`(계정 세션 id)가 있다. 접속·갱신 토큰 모두 계정 세션에 묶인다.
+- **계열 공유 금지**: 같은 갱신 계열을 웹 페이지와 CLI가 나눠 쥐면, 한쪽이 낡은 토큰을 쓰는 순간 계열이 폐기돼 `-420`이 난다(12-13 00:12 관찰, 추정 원인). v0.9부터 앱은 로그인·숨은 복구에서 `POST {domain}/user-app/auth/workspace/token/{wid}`(쿠키)로 **CLI 전용 계열**을 따로 발급하고 페이지 저장소에 복사하지 않는다. Chrome 디스크 수확(`auth-recover --driver chrome-disk`)은 Chrome과 계열을 공유하므로 당일용 임시방편이다.
+- **4.0 요청 헤더**: 워크스페이스 범위 요청은 `X-Scope-Type: workspace`, `X-Scope-Id: <wid>`, `Authorization: Bearer <token|refreshToken>`, 공통 `edit-from`·`app-platform`·`app-language`·`x-device-id`(`pld_DEVICE_ID`)·`X-Timezone-IANA`. 계정 범위는 쿠키만. 12-15 기준 범위 헤더 없이도 갱신은 통과했지만 v0.9 CLI는 웹과 같게 보낸다.
+- Keychain 묶음에 비밀 아닌 수명 메타데이터 `PLAUD_CREDENTIAL_SOURCE`(`app_mint`·`web_page`·`browser_import`·`curl`)와 `PLAUD_ACCOUNT_SESSION_EXPIRES_AT`(쿠키 만료 시각만, 또는 `missing`)를 둔다. `plaud auth --json`에 `account_session_state`·`reauth_recommended`·`proactive_mint_due`.
+
+#### 11.2.2 앱이 아직 쓰지 않는 4.0 엔드포인트 (번들 확인, 2026-12-15)
+
+| 기능 | 경로 |
+|---|---|
+| Hotwords(전사 사전) | `GET /file-app/v4/hotwords/list` · `POST …/hotwords/add {items:[{word, replaced_word, language, reading?}], source?}` · `PATCH …/hotwords/update/{id}` · `POST …/hotwords/delete {ids}` |
+| 화자 이름 라이브러리 | `GET /file-app/v4/speaker/names?limit=500` · `POST {names}` · `DELETE ?name=` |
+| 서버 작업 | `POST /file-app/v4/tasks/trans-sum {file_id,…}` · `tasks/summary` · `tasks/polish` · `GET /file-app/v4/task-status/{id}` |
+| 휴지통 | `POST /file-app/v4/nodes/restore` · `DELETE /file-app/v4/nodes/delete` |
+| 검색·규칙·기타 | `POST /search-app/v4/search` · `/file-app/v4/autoflow/rules` · `POST /file-app/v4/files/export` · `POST /file-app/v4/unread/files/ack {file_ids}` |
+
+`replaced_word`는 전사에 잘못 나온 말, `word`는 바꿔 넣을 말(용어집의 `오류 → 표기`). `plaud hotwords-diff`가 읽기 전용으로 비교한다.
+
 ## 12. 채널 조합 패턴 (실전)
 
 ### 12.1 회의 워크플로우 (가장 흔한 풀스택 시나리오)
@@ -400,6 +422,7 @@ HTTP 200 + `status: -1800907` ("Account migrated to 4.0")로 답한다. 인증 �
 
 ## 13. 변경 이력
 
+- **2026-12-15**: 4.0 인증 수명주기 실측(§11.2.1) — 30일 고정 계정 세션, 고정 `exp` 회전 갱신, CLI 전용 계열 발급, 4.0 범위 헤더. 미사용 4.0 엔드포인트 목록(§11.2.2).
 - **2026-12-11**: Plaud 4.0 계정 마이그레이션 대응 (§11.2). 옛 API `-1800907` 감지·자동 전환, ID 접두사 규칙, 4.0 웹 저장소 키.
 - **2026-09-06**: 공식 CLI 0.3.11 / MCP 0.3.10 배포물·설치 코드 재검증.
   - CLI 정제 전사·Outline·mark_memo·다중 요약 지원과 링크 본문 한계를 반영.

@@ -1,6 +1,14 @@
 # Plaud Note Manager — Development Status
 
-마지막 업데이트: 2026-10-26
+마지막 업데이트: 2026-12-15
+
+### 2026-12-15 v0.9.0 Plaud 4.0 인증 내구성 (기획 `docs/PLAN-v0.9.md`, gpt-6.3-astra)
+- 증상: 툴바 `auth` 빨강. 원인은 녹음 API가 아니라 인증 수명주기 — 앱 계정 세션이 30일 고정 기한(11-13 → 12-13)으로 끝났고, 그 전에 CLI와 웹 페이지가 같은 갱신 계열을 나눠 쥔 탓에 계열이 폐기(`-420`)된 것으로 보인다. 근거는 `docs/PLAUD-ACCESS-LAYERS.md` §11.2.1.
+- [x] 로그인·숨은 복구가 CLI 전용 계열을 발급(웹 저장소 mirror 제거, 실패 시 웹 쌍으로 대체), 갱신 토큰 JWT `exp`를 고정 계열 만료로 사용.
+- [x] 계정 세션 기한 수집(`pld_urt` 쿠키 만료만) → `plaud auth-session`, `auth --json`의 `account_session_state`·`reauth_recommended`·`proactive_mint_due`, 툴바 `로그인 D-N`/`앱 로그인 없음`, 계열 D-3 선제 발급.
+- [x] 4.0 범위 헤더(`X-Scope-Type/Id`, `X-Timezone-IANA`), `plaud sync`가 녹음·신규·휴지통 수 표시.
+- [x] `plaud hotwords-diff` — 용어집 ↔ Plaud Hotwords 읽기 전용 비교. 항목별 후보 정책(`core/hotwords.py::hotword_candidates`)은 사용자 결정 TODO.
+- 남은 것: **앱 안 로그인 1회**(이메일 코드)로 CLI 전용 계열 무장 후 실측(발급 쌍 ≠ 웹 쌍, 다음 날 갱신 유지). 이후 P0-05·P1-02·P1-04·P2-01B(Hotwords 등록).
 
 ### 2026-10-26 최종본 하나로 · 화자 일괄 지정 · 용어집 루프
 - [x] "듀얼"과 슬롯 "Integrated"를 **최종본** 하나로: 같은 입력(`collect_inputs` + 용어집·로스터), 최종본 탭에서 모델별 최종본 선택.
