@@ -19,6 +19,8 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .relabel import nfc
+
 # Plaud Web treats ASCII word characters as name boundaries (Korean names sit
 # next to particles such as 님/이/가, which must not block a match).
 _WORD = "A-Za-z0-9_"
@@ -28,7 +30,7 @@ def clean_mapping(mapping: Mapping[str, str]) -> dict[str, str]:
     """Drop empty names and no-op pairs; trim both sides."""
     cleaned: dict[str, str] = {}
     for old, new in mapping.items():
-        old, new = (old or "").strip(), (new or "").strip()
+        old, new = nfc(old).strip(), nfc(new).strip()
         if old and new and old != new:
             cleaned[old] = new
     return cleaned
@@ -43,7 +45,8 @@ def rename_all(
     out: list[dict[str, Any]] = []
     for seg in segments:
         old = seg.get("speaker")
-        new = mapping.get(old) if isinstance(old, str) else None
+        # NFC: labels written decomposed by older app runs still match.
+        new = mapping.get(nfc(old)) if isinstance(old, str) else None
         if new and new != old:
             seg = {**seg, "speaker": new}
             seg.setdefault("original_speaker", old)
@@ -59,7 +62,8 @@ def rename_at(
     changed = 0
     out: list[dict[str, Any]] = []
     for seg in segments:
-        if seg.get("start_time") == start_time and seg.get("speaker") == old and old != new:
+        same = nfc(seg.get("speaker") or "") == nfc(old)
+        if seg.get("start_time") == start_time and same and nfc(old) != nfc(new):
             seg = {**seg, "speaker": new}
             seg.setdefault("original_speaker", old)
             changed += 1
@@ -94,7 +98,7 @@ def saved_names(
 ) -> list[str]:
     """New names that actually landed: the old name was there and the new one
     is there now. These go to the workspace's name list."""
-    had = {seg.get("speaker") for seg in before}
-    has = {seg.get("speaker") for seg in after}
+    had = {nfc(seg.get("speaker") or "") for seg in before}
+    has = {nfc(seg.get("speaker") or "") for seg in after}
     names = [new for old, new in pairs.items() if old != new and old in had and new in has]
     return list(dict.fromkeys(names))

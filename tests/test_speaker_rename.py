@@ -5,6 +5,7 @@ same way."""
 from __future__ import annotations
 
 import json
+from subprocess import run as run_local_python  # bound before the suite's CLI guard
 from typing import Any
 
 import httpx
@@ -217,3 +218,36 @@ def test_v4_only_features_say_so_on_a_3x_account() -> None:
         client._api_version = "v3"
         with pytest.raises(PlaudAPIError, match="Plaud 4.0"):
             client.hotwords()
+
+
+# ------------------------------------------------- decomposed Hangul (NFD)
+
+
+def test_decomposed_labels_and_keys_match_either_way() -> None:
+    import unicodedata
+
+    nfd = unicodedata.normalize("NFD", "화자1")
+    assert len(nfd) == 5  # what macOS Process handed the CLI
+    stored_nfc = _segs("화자1", "화자2")
+    out, changed = rename_all(stored_nfc, clean_mapping({nfd: "한서진"}))
+    assert changed == 1 and out[0]["speaker"] == "한서진"
+
+    stored_nfd = _segs(nfd, "화자2")  # written decomposed by an older app run
+    out, changed = rename_all(stored_nfd, clean_mapping({"화자1": "한서진"}))
+    assert changed == 1
+    _out, one = rename_at(stored_nfd, 0, "화자1", "김도윤")
+    assert one == 1
+
+
+def test_cli_normalizes_its_arguments_before_parsing() -> None:
+    import sys
+    import unicodedata
+
+    nfd = unicodedata.normalize("NFD", "한서진")
+    code = "import sys; import cli.main; print(sys.argv[1] == {!r})".format(
+        unicodedata.normalize("NFC", "한서진")
+    )
+    done = run_local_python(
+        [sys.executable, "-c", code, nfd], capture_output=True, text=True, check=True
+    )
+    assert done.stdout.strip() == "True"

@@ -123,3 +123,15 @@ def test_relabel_keeps_an_existing_pipeline_error(storage: Storage) -> None:
     storage.upsert_dual("f1", status="vault-ready", error="quota", now=NOW)
     rl.relabel_recording(storage, "f1", {"speaker_0": "홍길동"})
     assert storage.get_dual("f1")["error"] == "quota"
+
+
+def test_local_relabel_matches_names_written_decomposed() -> None:
+    import unicodedata
+
+    from core.relabel import relabel_segments, relabel_text
+
+    nfd = unicodedata.normalize("NFD", "한서진")
+    text, changes = relabel_text(f"[00:00:01] {nfd}: 안녕하세요\n", {"한서진": "김도윤"})
+    assert changes == 1 and "김도윤:" in text
+    segs = [{"speaker": nfd}]
+    assert relabel_segments(segs, {"한서진": "김도윤"}) == 1 and segs[0]["speaker"] == "김도윤"

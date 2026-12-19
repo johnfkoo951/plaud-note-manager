@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import asdict
 from datetime import datetime
 from functools import wraps
@@ -27,6 +28,12 @@ from core.model_registry import PROVIDER_LABELS
 from core.storage import DEFAULT_DB, Storage
 from core.summarize import ModelCallError, ProviderBreaker, failure_reason
 from core.tags import normalize_tags
+
+# The app starts this CLI through Foundation's Process, which hands every
+# argument over in decomposed form (NFD): a Korean speaker label, title or
+# folder name then matched nothing and reached Plaud decomposed. Normalize
+# before Typer parses anything (2026-12-20).
+sys.argv[1:] = [unicodedata.normalize("NFC", arg) for arg in sys.argv[1:]]
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 console = Console()

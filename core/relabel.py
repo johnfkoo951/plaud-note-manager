@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,11 +38,18 @@ def is_placeholder(label: str) -> bool:
     return bool(_PLACEHOLDER_RE.match((label or "").strip()))
 
 
+def nfc(text: str) -> str:
+    """Hangul in one form. macOS hands a GUI app's process arguments over
+    decomposed (NFD): "화자1" arrived as five code points and matched nothing
+    stored precomposed (2026-12-20). Compare and write in NFC."""
+    return unicodedata.normalize("NFC", text or "")
+
+
 def clean_mapping(mapping: dict[str, str]) -> dict[str, str]:
-    """Drop blank targets and no-op pairs; trim both sides."""
+    """Drop blank targets and no-op pairs; trim both sides; NFC."""
     out: dict[str, str] = {}
     for old, new in mapping.items():
-        old, new = (old or "").strip(), (new or "").strip()
+        old, new = nfc(old).strip(), nfc(new).strip()
         if old and new and old != new:
             out[old] = new
     return out
@@ -52,6 +60,7 @@ def relabel_text(text: str, mapping: dict[str, str]) -> tuple[str, int]:
     mapping = clean_mapping(mapping)
     if not mapping or not text:
         return text, 0
+    text = nfc(text)  # names written decomposed by older app runs match too
 
     front = ""
     match = _FRONTMATTER_RE.match(text)
@@ -113,7 +122,7 @@ def relabel_segments(segments: list[dict[str, Any]], mapping: dict[str, str]) ->
     mapping = clean_mapping(mapping)
     touched = 0
     for seg in segments:
-        speaker = (seg.get("speaker") or "").strip()
+        speaker = nfc(seg.get("speaker") or "").strip()
         if speaker in mapping:
             seg["speaker"] = mapping[speaker]
             touched += 1
