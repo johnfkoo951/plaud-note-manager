@@ -34,8 +34,12 @@ enum AuthRecoveryPolicy {
     /// so a fresh token is never due again at once.
     static var accountTokenRenewLead: TimeInterval {
         let hours = UserDefaults.standard.double(forKey: "PlaudAccountTokenRenewLeadHours")
-        return hours > 0 ? min(hours, 23.5) * 3600 : 6 * 3600
+        return hours > 0 ? min(hours, 23.5) * 3600 : defaultAccountTokenRenewLead
     }
+    /// 12 h: the token is renewed about twice a day while the app runs, so a
+    /// closed lid of up to ~12 h (a night) still finds it alive; each renewal
+    /// mints one CLI family, so ~2 a day rather than one every few hours.
+    static let defaultAccountTokenRenewLead: TimeInterval = 12 * 3600
     /// Minimum gap between renewal attempts, so a failing one cannot loop.
     static let accountTokenRetryGap: TimeInterval = 30 * 60
 

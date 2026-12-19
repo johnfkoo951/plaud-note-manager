@@ -70,6 +70,8 @@ final class AuthLifecycleTests: XCTestCase {
         }
         XCTAssertFalse(due(nil), "no login cookie, nothing to renew")
         XCTAssertFalse(due(20 * 3600), "plenty of time left")
+        XCTAssertFalse(due(13 * 3600))
+        XCTAssertTrue(due(11 * 3600), "inside the 12-hour lead")
         XCTAssertTrue(due(5 * 3600))
         XCTAssertTrue(due(10 * 60))
         XCTAssertFalse(due(60), "about to lapse: the page renews it while booting")
