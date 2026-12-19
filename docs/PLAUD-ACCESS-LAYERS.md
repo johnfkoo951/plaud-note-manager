@@ -399,6 +399,8 @@ HTTP 200 + `status: -1800907` ("Account migrated to 4.0")로 답한다. 인증 �
 
 `replaced_word`는 전사에 잘못 나온 말, `word`는 바꿔 넣을 말(용어집의 `오류 → 표기`). `plaud hotwords-diff`가 읽기 전용으로 비교한다.
 
+**2026-12-20 앱 반영**: Hotwords(목록·추가·삭제·용어집 보내기), 화자 이름(`speaker/names` 조회·보고·삭제), 휴지통(`nodes/trash` `{items:[{node_id,origin_version}], enable_move_parent_to_trash:true}` · `nodes/restore` · `nodes/delete`), 읽음(`unread/files/ack`)을 CLI 와 앱에서 쓴다. Hotword 추가는 `language` 필수(웹 기본: 기존 항목의 언어 → 앱 언어 → `en`), 빈 `replaced_word` 는 `-1800602`. 웹의 화자 이름 바꾸기는 전사·다듬은 전사의 `speaker` 를 바꾸고(`original_speaker` 유지) 요약 본문에서 이름을 통째로 바꾸며(`[<span…>이름</span>]` → `[새 이름]`, ASCII 단어 경계), 새 이름을 `speaker/names` 에 `{name, labeled_at}` 로 보고한다. `has_replaced_speaker` 는 성문 라벨링 흐름에서만 보낸다. 아직 쓰지 않는 것: `tasks/summary`·`tasks/trans-sum`·`tasks/polish`, `search-app/v4/search`, `share/*`, `files/export`, `autoflow/rules`, `ai/customtemplates`.
+
 ## 12. 채널 조합 패턴 (실전)
 
 ### 12.1 회의 워크플로우 (가장 흔한 풀스택 시나리오)
@@ -423,6 +425,7 @@ HTTP 200 + `status: -1800907` ("Account migrated to 4.0")로 답한다. 인증 �
 
 ## 13. 변경 이력
 
+- **2026-12-20**: 4.0 기능 앱 반영(§11.2.2 아래) — Hotwords·화자 이름·휴지통·읽음, 화자 이름 바꾸기 웹 동작 재현.
 - **2026-12-20**: 계정 토큰(`pld_ut`, 24h)과 워크스페이스 계열의 수명 결합 확인(§11.2.1). 앱의 계정 토큰 유지 갱신, 지역 도메인 갱신, 인증 저널(`plaud auth-journal`).
 - **2026-12-15**: 4.0 인증 수명주기 실측(§11.2.1) — 30일 고정 계정 세션, 고정 `exp` 회전 갱신, CLI 전용 계열 발급, 4.0 범위 헤더. 미사용 4.0 엔드포인트 목록(§11.2.2).
 - **2026-12-11**: Plaud 4.0 계정 마이그레이션 대응 (§11.2). 옛 API `-1800907` 감지·자동 전환, ID 접두사 규칙, 4.0 웹 저장소 키.
