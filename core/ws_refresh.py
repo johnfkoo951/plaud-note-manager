@@ -47,6 +47,7 @@ from typing import Any
 
 import httpx
 
+from .auth_journal import fingerprint, record
 from .auth_status import _decode_jwt_payload, mask_id
 from .config import resolve_env_path
 from .secret_store import (
@@ -586,6 +587,7 @@ def _refresh_workspace_token_locked(
         )
 
     base_url = _env_value(values, "PLAUD_BASE_URL") or "https://api-apne1.plaud.ai"
+    journal = _refresh_journal(refresh_token, values, server_rejected=server_rejected)
     try:
         result = _call_workspace_refresh(
             base_url=base_url,
@@ -595,6 +597,7 @@ def _refresh_workspace_token_locked(
         )
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
+        journal("rejected" if code in (401, 403) else "unreachable", status=code)
         if code in (401, 403):
             from .auth_status import record_auth_rejection
 
@@ -611,8 +614,11 @@ def _refresh_workspace_token_locked(
             )
         return RefreshOutcome("unreachable", f"HTTP {code}")
     except httpx.RequestError as exc:
+        journal("unreachable", detail=type(exc).__name__)
         return RefreshOutcome("unreachable", f"network error: {exc}")
     except WorkspaceRefreshAPIError as exc:
+        rejected = exc.status in (-419, 401, 403, -420, 420, "-419", "401", "403", "-420", "420")
+        journal("rejected" if rejected else "unreachable", status=exc.status)
         if exc.status in (-419, 401, 403, "-419", "401", "403"):
             from .auth_status import record_auth_rejection
 
@@ -659,11 +665,37 @@ def _refresh_workspace_token_locked(
         )
 
     try:
-        return apply_refresh_result(result, env_path, now=now, already_locked=True)
+        outcome = apply_refresh_result(result, env_path, now=now, already_locked=True)
     except (OSError, CredentialStoreError) as exc:
         # The server may already have rotated the token.  _write_keychain has
         # retried the same returned value; never call the network again here.
+        journal("write_failed", new=fingerprint(result.refresh_token))
         return RefreshOutcome("write_failed", f"rotated token could not be persisted: {exc}")
+    journal(
+        outcome.status,
+        new=fingerprint(result.refresh_token),
+        access_expires_at=outcome.access_expires_at,
+    )
+    return outcome
+
+
+def _refresh_journal(refresh_token: str, values: Mapping[str, str], *, server_rejected: bool):
+    """Bind the fields every refresh journal line shares."""
+    access = _decode_jwt_payload(_strip_bearer(_env_value(values, "PLAUD_AUTHORIZATION"))) or {}
+    session = access.get("ut_sid")
+
+    def write(outcome: str, **fields: object) -> None:
+        record(
+            "ws_refresh",
+            outcome=outcome,
+            old=fingerprint(refresh_token),
+            session=str(session)[:8] if session else None,
+            after_api_rejection=server_rejected or None,
+            source=_env_value(values, "PLAUD_CREDENTIAL_SOURCE") or None,
+            **fields,
+        )
+
+    return write
 
 
 def _disarm(env_path: Path, *, already_locked: bool = False) -> None:

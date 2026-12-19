@@ -164,6 +164,11 @@ def test_app_mint_replaces_a_stored_refresh_that_still_works(
     assert values["PLAUD_WS_REFRESH_EXPIRES_AT"] == str(now + 29 * 86_400)
     assert values["PLAUD_CREDENTIAL_SOURCE"] == "app_mint"
     assert values["PLAUD_ACCOUNT_SESSION_EXPIRES_AT"] == str(account_end)
+    from core.auth_journal import fingerprint, tail
+
+    [installed] = [item for item in tail() if item["event"] == "credential_installed"]
+    assert installed["source"] == "app_mint" and installed["replaced_refresh"] is True
+    assert installed["refresh"] == fingerprint(minted_refresh)
 
 
 def test_page_capture_without_source_is_recorded_as_web_page(

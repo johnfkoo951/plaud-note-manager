@@ -1040,6 +1040,47 @@ def auth_session_cmd(
     console.print("[green]recorded[/green] app login session horizon")
 
 
+@safe_command(name="auth-log")
+def auth_log_cmd(
+    event: str = typer.Option(..., "--event", help="short event name, e.g. silent_recovery"),
+    detail: str = typer.Option(None, "--detail", help="free text; never a token"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Append an app-side auth event to the auth journal — app bridge.
+
+    The app's WebView steps (silent recovery, login keep-alive) happen outside
+    the CLI. Logging them next to the CLI's own refresh events puts both sides
+    of a renewal failure on one timeline (`plaud auth-journal`).
+    """
+    from core.auth_journal import record
+
+    name = "".join(ch for ch in event.strip() if ch.isalnum() or ch in "_-.:")[:64] or "app_event"
+    record(name, origin="app", detail=(detail or "")[:500] or None)
+    if json_out:
+        _emit_json({"status": "ok"})
+
+
+@safe_command(name="auth-journal")
+def auth_journal_cmd(
+    limit: int = typer.Option(30, "--limit", "-n", help="number of newest events"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show recent auth lifecycle events: refreshes, rejections, recoveries."""
+    from core.auth_journal import journal_path, tail
+
+    events = tail(limit)
+    if json_out:
+        _emit_json({"path": str(journal_path()), "events": events})
+        return
+    if not events:
+        console.print(f"[dim]no auth events yet ({journal_path()})[/dim]")
+        return
+    skip = {"ts", "at", "event", "pid"}
+    for item in events:
+        rest = " ".join(f"{key}={value}" for key, value in item.items() if key not in skip)
+        console.print(f"{item.get('at', '?')}  [bold]{item.get('event', '?')}[/bold]  {rest}")
+
+
 @safe_command(name="refresh-auth")
 def refresh_auth_cmd(
     json_out: bool = typer.Option(

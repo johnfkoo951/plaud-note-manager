@@ -177,10 +177,17 @@ def _write_env(
             already_locked=True,
             retire_auth_rejection=retire_auth_rejection,
         )
+        from .auth_journal import fingerprint, record
         from .ws_refresh import workspace_refresh_is_armed
 
-        token_present = workspace_refresh_is_armed(
-            load_credential_values(env_path, already_locked=True)
+        stored = load_credential_values(env_path, already_locked=True)
+        token_present = workspace_refresh_is_armed(stored)
+        record(
+            "credential_installed",
+            source=updates["PLAUD_CREDENTIAL_SOURCE"],
+            replaced_refresh=replace_workspace_refresh,
+            refresh=fingerprint(stored.get("PLAUD_WS_REFRESH_TOKEN")),
+            auto_refresh_armed=token_present,
         )
         return token_present, ""
 

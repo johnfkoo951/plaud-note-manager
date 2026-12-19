@@ -151,6 +151,15 @@ def record_auth_rejection(
     payload = {"rejected_at": now, "status": status}
     if authorization:
         payload["generation"] = authorization_fingerprint(authorization)
+    from .auth_journal import record
+
+    record(
+        "server_rejected",
+        now=now,
+        scope=scope,
+        status=status,
+        generation=payload.get("generation", "")[:8] or None,
+    )
     temp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
