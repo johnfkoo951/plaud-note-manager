@@ -221,3 +221,69 @@ def test_recording_without_a_cmds_transcript_has_nothing_to_propose(tmp_path: Pa
     storage.upsert_file(PlaudFile(id="empty", filename="x"), now=NOW)
     # No speakers is not a failure — it returns empty rather than raising.
     assert ds.propose_speaker_names(storage, "empty", model="codex") == []
+
+
+# -- Plaud names as speaker clues -------------------------------------------
+
+
+def _hint_storage(
+    tmp_path: Path, plaud: list[tuple[str, int, int]], cmds: list[tuple[str, int, int]]
+) -> Storage:
+    s = Storage(tmp_path / "hints.db")
+    s.upsert_file(PlaudFile(id="h1", filename="성경공부"), now=NOW)
+    s.save_content(
+        FileContent(
+            file_id="h1",
+            title="성경공부",
+            transcript=[
+                TranscriptSegment(start_time=a, end_time=b, speaker=name, content="…")
+                for name, a, b in plaud
+            ],
+        ),
+        now=NOW,
+    )
+    if cmds:
+        s.save_cmds_transcript(
+            file_id="h1",
+            model="scribe_v1",
+            language="ko",
+            text="…",
+            segments_json=json.dumps(
+                [{"speaker": sp, "start_ms": a, "end_ms": b, "content": "…"} for sp, a, b in cmds]
+            ),
+            now=NOW,
+        )
+    return s
+
+
+def test_plaud_names_line_up_with_cmds_numbers(tmp_path: Path) -> None:
+    s = _hint_storage(
+        tmp_path,
+        plaud=[("홍길동", 0, 9000), ("김철수", 9000, 12000), ("Speaker 3", 12000, 20000)],
+        cmds=[("speaker_0", 0, 9000), ("speaker_1", 9000, 12000), ("speaker_2", 12000, 20000)],
+    )
+    named, matches = ds.plaud_name_matches(s, "h1")
+    assert named == [("홍길동", 1), ("김철수", 1)]  # Plaud's own numbers are not names
+    assert [(m["speaker"], m["name"], m["strong"]) for m in matches] == [
+        ("speaker_0", "홍길동", True),
+        ("speaker_1", "김철수", True),
+    ]
+    text = ds.speaker_hints_text(s, "h1")
+    assert "홍길동(1줄), 김철수(1줄)" in text
+    assert "- speaker_0 → 홍길동 (100%)" in text
+
+
+def test_a_weak_match_is_marked_for_checking(tmp_path: Path) -> None:
+    s = _hint_storage(
+        tmp_path,
+        plaud=[("홍길동", 0, 2000)],
+        cmds=[("speaker_0", 0, 10000)],
+    )
+    _, matches = ds.plaud_name_matches(s, "h1")
+    assert matches[0]["strong"] is False
+    assert "약함" in ds.speaker_hints_text(s, "h1")
+
+
+def test_no_named_plaud_speakers_says_so(tmp_path: Path) -> None:
+    s = _hint_storage(tmp_path, plaud=[("Speaker 1", 0, 1000)], cmds=[])
+    assert ds.speaker_hints_text(s, "h1").startswith("(없음")

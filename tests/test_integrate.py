@@ -197,3 +197,76 @@ def test_split_integrated_missing_markers_keeps_raw_as_summary() -> None:
 
     assert transcript == ""
     assert summary == "plain model output"
+
+
+# -- verification notes ------------------------------------------------------
+
+REVIEW = "===REVIEW_BEGIN===\n## 이름·명칭\n- [00:01:02] 홍길둥 → 홍길동 (용어집)\n===REVIEW_END==="
+
+
+def test_review_is_split_out_and_never_leaks_into_the_transcript() -> None:
+    from core.integrate import split_review
+
+    assert split_review(FUSED + "\n" + REVIEW).startswith("## 이름·명칭")
+    assert split_review(FUSED) == ""
+    # Legacy format: the review sits after the marker, where the transcript is.
+    legacy = "요약\n===TRANSCRIPT===\n[00:00:01] a: 안녕\n" + REVIEW
+    transcript, summary = split_integrated(legacy)
+    assert transcript == "[00:00:01] a: 안녕"
+    assert summary == "요약"
+
+
+def test_integrate_writes_the_review_and_clears_a_stale_one(
+    calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(integrate_mod, "run_model", lambda *a, **k: FUSED + "\n" + REVIEW)
+    paths = integrate(file_id="f1", model="claude", template_name=DUAL_TEMPLATE, **INPUTS)
+    review = paths["review"].read_text(encoding="utf-8")
+    assert "kind: review" in review and review.endswith("(용어집)")
+    assert "REVIEW_BEGIN" not in paths["transcript"].read_text(encoding="utf-8")
+
+    monkeypatch.setattr(integrate_mod, "run_model", lambda *a, **k: FUSED)
+    paths = integrate(file_id="f1", model="claude", template_name=DUAL_TEMPLATE, **INPUTS)
+    assert not paths["review"].exists()
+
+
+@pytest.mark.parametrize("template", [DUAL_TEMPLATE, "default"])
+def test_both_final_templates_carry_speaker_hints_and_context(
+    calls, monkeypatch: pytest.MonkeyPatch, template: str
+) -> None:
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        integrate_mod, "run_model", lambda _m, prompt, **k: prompts.append(prompt) or FUSED
+    )
+    integrate(
+        file_id="f1",
+        model="claude",
+        template_name=template,
+        speaker_hints="- speaker_0 → 홍길동 (84%)",
+        transcription_context="홍길동 — 오류: 홍길둥",
+        **INPUTS,
+    )
+    assert "- speaker_0 → 홍길동 (84%)" in prompts[0]
+    assert "홍길동 — 오류: 홍길둥" in prompts[0]
+    assert "===REVIEW_BEGIN===" in prompts[0]
+    assert "{speaker_hints}" not in prompts[0] and "{transcription_context}" not in prompts[0]
+
+
+def test_long_recordings_get_more_time(calls, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.integrate import integrate_timeout
+
+    assert integrate_timeout("", "") == 600
+    assert integrate_timeout("가" * 61_000, "가" * 56_000) == 600 + 117_000 // 60
+    assert integrate_timeout("가" * 900_000, "") == 3600
+
+    seen: dict = {}
+    monkeypatch.setattr(integrate_mod, "run_model", lambda *a, **k: seen.update(k) or FUSED)
+    integrate(
+        file_id="f1",
+        model="claude",
+        template_name=DUAL_TEMPLATE,
+        cmds_transcript="가" * 60_000,
+        plaud_transcript="b",
+        plaud_summaries="c",
+    )
+    assert seen["timeout"] == 600 + 60_001 // 60

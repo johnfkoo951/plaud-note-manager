@@ -4295,14 +4295,13 @@ private struct FinalPanel: View {
 
     @ObservedObject var store: FileStore
     @State private var tab: Tab = .transcript
-    @State private var copied: String?
     /// Every final of this recording, newest first; `chosenLabel` nil = newest.
     @State private var variants: [IntegratedContentVM] = []
     @State private var chosenLabel: String?
     @AppStorage("defaultContentViewMode") private var viewModeRaw: String =
         ContentViewMode.rendered.rawValue
 
-    enum Tab: Hashable { case transcript, summary }
+    enum Tab: Hashable { case transcript, summary, review }
 
     private struct VariantsKey: Equatable {
         let fileID: String?
@@ -4338,7 +4337,10 @@ private struct FinalPanel: View {
             }
         }
         .onChange(of: store.selectedID) { _, _ in
-            tab = .transcript; copied = nil; chosenLabel = nil; variants = []
+            tab = .transcript; chosenLabel = nil; variants = []
+        }
+        .onChange(of: hasReview) { _, has in
+            if !has && tab == .review { tab = .transcript }
         }
         .task(id: VariantsKey(fileID: store.selectedID, newest: newest,
                               revision: store.contentRevision)) {
@@ -4352,33 +4354,36 @@ private struct FinalPanel: View {
     }
 
     private var header: some View {
-        HStack(spacing: AppUI.spacingS) {
-            Label("최종본 · Plaud × CMDS 비교",
-                  systemImage: "bolt.badge.waveform")
-                .font(AppUI.sectionFont)
-                .foregroundStyle(.secondary)
+        SourcePanelHeader(
+            title: "최종본",
+            systemImage: "bolt.badge.waveform",
+            help: "Plaud 전사와 CMDS 전사를 비교해 만든 최종 전사·요약"
+        ) {
             if variants.count > 1 {
                 variantMenu
             } else if let label = integrated?.label {
-                Text(Self.variantName(label))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                PanelDetailText(text: Self.variantName(label))
             }
-            Spacer()
+        } tabs: {
             if integrated != nil {
-                Picker("", selection: $tab) {
-                    Text("Transcript").tag(Tab.transcript)
-                    Text("Summary").tag(Tab.summary)
+                PanelTabStrip {
+                    PanelTab(title: "Transcript", isSelected: tab == .transcript) { tab = .transcript }
+                    PanelTab(title: "Summary", isSelected: tab == .summary) { tab = .summary }
+                    if hasReview {
+                        PanelTab(title: "Review", isSelected: tab == .review,
+                                 help: "이름·명칭, 내용, 화자 귀속, 논리를 점검한 노트") { tab = .review }
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 190)
+            }
+        } trailing: {
+            if integrated != nil {
+                ViewModeSegment(rawValue: $viewModeRaw)
                 copyMenu
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
+
+    private var hasReview: Bool { !(integrated?.review.isEmpty ?? true) }
 
     /// Several models made a final for this recording: read any of them.
     private var variantMenu: some View {
@@ -4409,36 +4414,32 @@ private struct FinalPanel: View {
         label.replacingOccurrences(of: "__", with: " · ")
     }
 
-    /// Copy for downstream context use: current tab, or both stitched.
+    /// Copy for downstream context use: everything as one block, or a part.
     private var copyMenu: some View {
-        Menu {
-            Button("Copy Transcript") { copy(integrated?.transcript ?? "", tag: "transcript") }
-            Button("Copy Summary") { copy(integrated?.summary ?? "", tag: "summary") }
-            Button("Copy Both (context block)") {
-                guard let i = integrated else { return }
-                copy("## Summary\n\n\(i.summary)\n\n## Final Transcript\n\n\(i.transcript)",
-                     tag: "both")
+        PanelCopyMenu(help: "최종본을 클립보드로 — 다른 작업의 컨텍스트로 붙여넣기") { copy in
+            Button("Copy all") { copy(buildAll()) }
+            Divider()
+            Button("Copy transcript") { copy(integrated?.transcript ?? "") }
+                .disabled(integrated?.transcript.isEmpty ?? true)
+            Button("Copy summary") { copy(integrated?.summary ?? "") }
+                .disabled(integrated?.summary.isEmpty ?? true)
+            if hasReview {
+                Button("Copy review") { copy(integrated?.review ?? "") }
             }
-        } label: {
-            Label(copied == nil ? "Copy" : "Copied ✓",
-                  systemImage: copied == nil ? "doc.on.doc" : "checkmark.circle.fill")
-                .font(AppUI.metaFont)
-                .foregroundStyle(copied == nil ? Color.primary : Color.green)
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help("최종본을 클립보드로 — 다른 콘텐츠 작업의 컨텍스트로 붙여넣기")
     }
 
-    private func copy(_ text: String, tag: String) {
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        copied = tag
-        Task {
-            try? await Task.sleep(nanoseconds: 1_600_000_000)
-            copied = nil
-        }
+    private func buildAll() -> String {
+        guard let i = integrated else { return "" }
+        let file = store.selectedFile
+        return FinalCopy.all(.init(
+            title: file?.filename ?? store.content?.title ?? "",
+            recordedAt: file?.createdAt,
+            durationMs: file?.durationMs,
+            summary: i.summary,
+            transcript: i.transcript,
+            review: i.review
+        ))
     }
 
     @ViewBuilder
@@ -4469,6 +4470,15 @@ private struct FinalPanel: View {
                 RawTextView(wrapLines: wrapLines, text: integrated.summary)
             } else {
                 MarkdownDocumentView(text: integrated.summary)
+            }
+        case .review:
+            if integrated.review.isEmpty {
+                CenteredStateView(message: "이 최종본에는 Review가 없습니다.\n최종본을 다시 만들면 이름·내용·화자·논리를 점검한 Review가 함께 나옵니다.",
+                                  systemImage: "checkmark.shield")
+            } else if mode == .raw {
+                RawTextView(wrapLines: wrapLines, text: integrated.review)
+            } else {
+                MarkdownDocumentView(text: integrated.review)
             }
         }
     }
@@ -4504,6 +4514,9 @@ private struct PlaudPanel: View {
     @State private var tab: Tab = .summary
     @State private var summaryIndex: Int = 0
     @State private var renamingSpeakers: Bool = false
+    /// Distinct speakers of the Plaud transcript — worked out once per
+    /// transcript, not on every body pass (the transcript can be 150KB+).
+    @State private var speakers: [String] = []
     @AppStorage("defaultContentViewMode") private var viewModeRaw: String =
         ContentViewMode.rendered.rawValue
 
@@ -4527,67 +4540,68 @@ private struct PlaudPanel: View {
             // selected tab index so it never points past the new array bounds.
             summaryIndex = 0
         }
+        .task(id: store.content?.transcript) {
+            let transcript = store.content?.transcript ?? ""
+            let found = await Task.detached(priority: .userInitiated) {
+                Self.distinctSpeakers(in: transcript)
+            }.value
+            guard !Task.isCancelled else { return }
+            speakers = found
+        }
         .sheet(isPresented: $renamingSpeakers) {
             if let fid = store.selectedID {
                 PlaudSpeakerRenameSheet(
                     store: store,
                     fileID: fid,
-                    speakers: Self.distinctSpeakers(
-                        in: store.content?.transcript ?? ""
-                    )
+                    speakers: speakers
                 ) { renamingSpeakers = false }
             }
         }
     }
 
     private var tabBar: some View {
-        HStack(spacing: 4) {
-            Label("Plaud", systemImage: "waveform.badge.mic")
-                .font(AppUI.sectionFont)
-                .foregroundStyle(.secondary)
-            Divider().frame(height: 14)
-
-            tabButton("Transcript", .transcript)
-            ForEach(Array((store.content?.summaries ?? []).enumerated()),
-                    id: \.offset) { idx, s in
-                Button {
-                    tab = .summary; summaryIndex = idx
-                } label: {
-                    Text(s.title)
-                        .font(AppUI.controlFont)
-                        .foregroundStyle(tab == .summary && summaryIndex == idx
-                                         ? .primary : .secondary)
-                        .fontWeight(tab == .summary && summaryIndex == idx
-                                    ? .semibold : .regular)
-                        .lineLimit(1)
-                        .fixedSize()
+        SourcePanelHeader(
+            title: "Plaud",
+            systemImage: "waveform.badge.mic",
+            help: "Plaud 서버의 전사·요약"
+        ) {
+        } tabs: {
+            PanelTabStrip {
+                PanelTab(title: "Transcript", isSelected: tab == .transcript) { tab = .transcript }
+                ForEach(Array((store.content?.summaries ?? []).enumerated()),
+                        id: \.offset) { idx, s in
+                    PanelTab(title: s.title,
+                             isSelected: tab == .summary && summaryIndex == idx) {
+                        tab = .summary; summaryIndex = idx
+                    }
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 6)
+                PanelTab(title: "Outline", isSelected: tab == .outline) { tab = .outline }
             }
-            tabButton("Outline", .outline)
-
-            Spacer()
+        } trailing: {
             ViewModeSegment(rawValue: $viewModeRaw)
-            Button {
-                renamingSpeakers = true
-            } label: {
-                Image(systemName: "person.2")
-                    .help("Rename speakers in the Plaud transcript (applies on the Plaud server)")
-            }
-            .buttonStyle(.borderless)
-            .frame(width: 28)
-            .disabled(store.selectedID == nil
-                      || (store.content?.transcript.isEmpty ?? true))
             copyMenu
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+    }
+
+    /// Same strip as above the CMDS and 최종본 transcripts; here the rename
+    /// goes to the Plaud server, so it opens the Plaud rename sheet.
+    @ViewBuilder
+    private var speakerStrip: some View {
+        if !speakers.isEmpty {
+            SpeakerSummaryRow(labels: speakers) {
+                SavedSpeakersButton(store: store)
+                Button("이름 바꾸기") { renamingSpeakers = true }
+                    .buttonStyle(.borderless)
+                    .font(AppUI.metaFont)
+                    .disabled(store.selectedID == nil)
+                    .help("Plaud 서버의 전사에서 화자 이름을 바꿉니다. CMDS 전사·최종본은 그대로입니다.")
+            }
+        }
     }
 
     /// Distinct speaker labels in the formatted Plaud transcript
     /// (`[ts] Speaker: content` lines), in first-seen order.
-    private static func distinctSpeakers(in transcript: String) -> [String] {
+    nonisolated private static func distinctSpeakers(in transcript: String) -> [String] {
         var seen: [String] = []
         for line in transcript.components(separatedBy: .newlines) {
             guard line.first == "[",
@@ -4604,42 +4618,19 @@ private struct PlaudPanel: View {
         return seen
     }
 
-    private func tabButton(_ title: String, _ k: Tab) -> some View {
-        Button { tab = k } label: {
-            Text(title)
-                .font(AppUI.controlFont)
-                .foregroundStyle(tab == k ? .primary : .secondary)
-                .fontWeight(tab == k ? .semibold : .regular)
-                // Segment labels never wrap mid-word when the pane narrows.
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 6)
-    }
-
     private var copyMenu: some View {
-        Menu {
-            Button("Copy all") { store.copyToClipboard(buildAll()) }
+        PanelCopyMenu(help: "Plaud 전사·요약을 클립보드로") { copy in
+            Button("Copy all") { copy(buildAll()) }
             Divider()
-            Button("Copy Transcript") {
-                store.copyToClipboard(store.content?.transcript ?? "")
-            }
+            Button("Copy transcript") { copy(store.content?.transcript ?? "") }
+                .disabled(store.content?.transcript.isEmpty ?? true)
             ForEach(Array((store.content?.summaries ?? []).enumerated()),
                     id: \.offset) { _, s in
-                Button("Copy \(s.title)") {
-                    store.copyToClipboard(s.body)
-                }
+                Button("Copy \(s.title)") { copy(s.body) }
             }
-            Button("Copy Outline") {
-                store.copyToClipboard(store.content?.outline ?? "")
-            }
-        } label: {
-            Image(systemName: "doc.on.clipboard")
-                .help("Copy Plaud package to clipboard")
+            Button("Copy outline") { copy(store.content?.outline ?? "") }
+                .disabled(store.content?.outline.isEmpty ?? true)
         }
-        .menuStyle(.borderlessButton)
-        .frame(width: 32)
     }
 
     private func buildAll() -> String {
@@ -4668,11 +4659,14 @@ private struct PlaudPanel: View {
             switch tab {
             case .transcript:
                 let transcript = plaudContent.transcript
-                if mode == .raw {
-                    RawTextView(wrapLines: wrapLines, text: transcript)
-                } else {
-                    TranscriptBubbleList(text: transcript,
-                                         selfNames: store.selfSpeakerNames)
+                VStack(alignment: .leading, spacing: 10) {
+                    speakerStrip
+                    if mode == .raw {
+                        RawTextView(wrapLines: wrapLines, text: transcript)
+                    } else {
+                        TranscriptBubbleList(text: transcript,
+                                             selfNames: store.selfSpeakerNames)
+                    }
                 }
             case .summary:
                 if !plaudContent.summaries.isEmpty,
@@ -4775,6 +4769,7 @@ private struct PlaudSpeakerRenameSheet: View {
 
     /// Target name per raw speaker label, prefilled with the current name.
     @State private var names: [String: String] = [:]
+    @State private var roster: [Database.Speaker] = []
 
     private var isRunning: Bool { store.plaudRelabelingIDs.contains(fileID) }
 
@@ -4793,14 +4788,14 @@ private struct PlaudSpeakerRenameSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Rename speakers").font(.headline)
-            Text("Renames the speakers on the Plaud server transcript, then refreshes the local copy.")
+            Text("Plaud 화자 이름 바꾸기").font(.headline)
+            Text("Plaud 서버의 전사에서 이름을 바꾸고 로컬 사본을 다시 받아옵니다. CMDS 전사와 최종본은 그대로입니다.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if speakers.isEmpty {
-                Text("No speaker labels found in this transcript.")
+                Text("이 전사에서 화자를 찾지 못했습니다.")
                     .font(AppUI.bodyFont)
                     .foregroundStyle(.secondary)
             } else {
@@ -4814,9 +4809,10 @@ private struct PlaudSpeakerRenameSheet: View {
                         Image(systemName: "arrow.right")
                             .font(.caption)
                             .foregroundStyle(.tertiary)
-                        IMETextField("New name", text: binding(for: raw))
+                        IMETextField("새 이름", text: binding(for: raw))
                             .textFieldStyle(.roundedBorder)
                             .disabled(isRunning)
+                        rosterMenu(raw)
                     }
                 }
             }
@@ -4824,14 +4820,14 @@ private struct PlaudSpeakerRenameSheet: View {
             HStack {
                 if isRunning {
                     ProgressView().controlSize(.small)
-                    Text("Renaming on Plaud…")
+                    Text("Plaud에서 바꾸는 중…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel") { dismiss() }
+                Button("취소") { dismiss() }
                     .disabled(isRunning)
-                Button("Apply") { apply() }
+                Button("적용") { apply() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(isRunning || changedMapping.isEmpty)
             }
@@ -4842,7 +4838,32 @@ private struct PlaudSpeakerRenameSheet: View {
             for raw in speakers where names[raw] == nil {
                 names[raw] = raw
             }
+            roster = Database.shared.savedSpeakers()
         }
+    }
+
+    /// The same ▾ as the speaker strip: pick a saved speaker for this label.
+    private func rosterMenu(_ raw: String) -> some View {
+        Menu {
+            if roster.isEmpty {
+                Text("저장된 화자가 없습니다")
+            } else {
+                Section("저장된 화자") {
+                    ForEach(roster) { sp in
+                        Button(sp.isSelf ? "★ \(sp.name)" : sp.name) { names[raw] = sp.name }
+                    }
+                }
+            }
+            Divider()
+            Button("바꾸지 않기") { names[raw] = raw }
+        } label: {
+            Image(systemName: "chevron.down.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(isRunning)
+        .help("저장된 화자에서 고르기")
     }
 
     private func binding(for raw: String) -> Binding<String> {
@@ -4879,7 +4900,6 @@ private struct CmdsPanel: View {
     /// Per-section, per-raw-speaker target name. Keyed by "<sectionId>::<raw>".
     @State private var sectionMap: [String: String] = [:]
     @State private var savedSpeakers: [Database.Speaker] = []
-    @State private var managingSpeakers: Bool = false
     @State private var gapSeconds: Double = 10
     @State private var refreshRevision = 0
 
@@ -4904,13 +4924,12 @@ private struct CmdsPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     controlBar
-                    Divider()
                     if let cmds = store.cmdsTranscript, !cmds.isEmpty {
                         if let fid = store.selectedID {
                             SpeakerNamingBar(store: store, fileID: fid, transcript: cmds)
                         }
                         if sections.count > 1 {
-                            DisclosureGroup("구간별로 다르게 지정 (한 녹음에 여러 대화)") {
+                            DisclosureGroup("구간별로 다르게 지정 — 한 녹음에 대화 \(sections.count)개") {
                                 sectionRelabelBars
                                     .padding(.top, 6)
                             }
@@ -4925,12 +4944,13 @@ private struct CmdsPanel: View {
                     } else if let fid = store.selectedID,
                               store.transcribingIDs.contains(fid) {
                         CenteredStateView(
-                            message: "Transcribing with ElevenLabs Scribe…",
+                            message: "ElevenLabs Scribe로 전사하는 중…",
                             loading: true
                         )
                     } else {
                         CenteredStateView(
-                            message: "No CMDS transcript yet — set speaker count above and click Transcribe."
+                            message: "아직 CMDS 전사가 없습니다.\n위에서 화자 수를 정하고 ‘ElevenLabs로 전사’를 누르세요.",
+                            systemImage: "person.wave.2"
                         )
                     }
                 }
@@ -4956,50 +4976,41 @@ private struct CmdsPanel: View {
             sectionMap = [:]
         }
         .onChange(of: gapSeconds) { _, _ in sectionMap = [:] }
-        .sheet(isPresented: $managingSpeakers) {
-            SpeakersManagerSheet(store: store) {
-                managingSpeakers = false
-                refresh()
-            }
-        }
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            Label("CMDS · ElevenLabs Scribe", systemImage: "person.wave.2")
-                .font(AppUI.sectionFont)
-                .foregroundStyle(.secondary)
-            Spacer()
+        SourcePanelHeader(
+            title: "CMDS",
+            systemImage: "person.wave.2",
+            help: "ElevenLabs Scribe로 직접 만든 전사"
+        ) {
+            PanelDetailText(text: "ElevenLabs Scribe")
+        } tabs: {
+        } trailing: {
             ViewModeSegment(rawValue: $viewModeRaw)
             copyMenu
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
     }
 
+    private var hasTranscript: Bool { !(store.cmdsTranscript ?? "").isEmpty }
+
     private var copyMenu: some View {
-        Menu {
-            Button("Copy all sections") {
-                store.copyToClipboard(buildAllSections())
-            }
+        PanelCopyMenu(help: "CMDS 전사를 클립보드로") { copy in
+            Button("Copy all") { copy(buildAllSections()) }
+                .disabled(!hasTranscript)
+                .help(sections.count > 1 ? "대화 구간마다 머리글을 붙여 전부" : "")
             Divider()
-            Button("Copy full transcript") {
-                store.copyToClipboard(store.cmdsTranscript ?? "")
-            }
+            Button("Copy transcript") { copy(store.cmdsTranscript ?? "") }
+                .disabled(!hasTranscript)
             if sections.count > 1 {
                 Divider()
                 ForEach(sections) { sec in
                     Button("Copy [\(formatTime(sec.startSec))–\(formatTime(sec.endSec))]") {
-                        store.copyToClipboard(sectionPackage(sec))
+                        copy(sectionPackage(sec))
                     }
                 }
             }
-        } label: {
-            Image(systemName: "doc.on.clipboard")
-                .help("Copy CMDS package to clipboard")
         }
-        .menuStyle(.borderlessButton)
-        .frame(width: 32)
     }
 
     private func sectionPackage(_ sec: Database.CmdsSection) -> String {
@@ -5020,42 +5031,65 @@ private struct CmdsPanel: View {
         refreshRevision &+= 1
     }
 
+    /// Transcription settings, drawn as the same strip as the speaker bar
+    /// below it. Saved speakers moved into that bar, so every transcript
+    /// (Plaud, CMDS, 최종본) reaches them from the same place.
     private var controlBar: some View {
-        HStack(spacing: 8) {
-            Text("Speakers:")
+        let isTranscribing = store.selectedID.map { store.transcribingIDs.contains($0) } ?? true
+        return HStack(spacing: 8) {
+            Image(systemName: "waveform")
+                .foregroundStyle(.secondary)
+            Text("전사")
+                .font(AppUI.sectionFont)
+                .foregroundStyle(.secondary)
+            Text("화자 수")
+                .font(AppUI.metaFont)
+                .foregroundStyle(.secondary)
             Stepper(value: $numSpeakers, in: 0...10) {
-                Text(numSpeakers == 0 ? "Auto" : "\(numSpeakers)")
-                    .font(.body.monospacedDigit())
+                Text(numSpeakers == 0 ? "자동" : "\(numSpeakers)명")
+                    .font(AppUI.metaFont.monospacedDigit())
+                    .frame(minWidth: 30, alignment: .trailing)
             }
-            .frame(width: 110)
-            .help("0 = Auto (ElevenLabs decides). 1-10 = pin to that count.")
-            Button("Transcribe with ElevenLabs") {
+            .fixedSize()
+            .help("자동 = ElevenLabs가 정합니다. 1–10 = 그 인원으로 고정합니다.")
+            Button {
                 if let fid = store.selectedID {
                     Task { await store.transcribeWithElevenLabs(fid,
                                                                 numSpeakers: numSpeakers) }
                 }
+            } label: {
+                if isTranscribing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(hasTranscript ? "다시 전사" : "ElevenLabs로 전사")
+                }
             }
-            .disabled(store.selectedID.map { store.transcribingIDs.contains($0) } ?? true)
+            .controlSize(.small)
+            .disabled(isTranscribing)
+            .help(hasTranscript
+                  ? "ElevenLabs Scribe로 처음부터 다시 전사합니다 (크레딧 사용)."
+                  : "ElevenLabs Scribe로 전사합니다 (크레딧 사용).")
 
-            Divider().frame(height: 18)
-            Text("Conv. gap:")
+            Divider().frame(height: 16)
+            Text("대화 구분")
+                .font(AppUI.metaFont)
+                .foregroundStyle(.secondary)
             Stepper(value: $gapSeconds, in: 3...60, step: 1) {
-                Text("\(Int(gapSeconds))s")
+                Text("\(Int(gapSeconds))초")
+                    .font(AppUI.metaFont.monospacedDigit())
+                    .frame(minWidth: 26, alignment: .trailing)
             }
-            .frame(width: 100)
-            .help("Silence gap (seconds) that splits one recording into multiple "
-                  + "conversations. Each conversation gets its own speaker mapping.")
-
-            Spacer()
-            Button("Manage saved speakers") { managingSpeakers = true }
-                .buttonStyle(.borderless)
+            .fixedSize()
+            .help("이만큼 조용하면 다른 대화로 나눕니다. 나뉜 대화마다 화자를 따로 지정할 수 있습니다.")
+            Spacer(minLength: 0)
         }
+        .panelStripBackground()
     }
 
     @ViewBuilder
     private var sectionRelabelBars: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("\(sections.count) conversations detected (gap ≥ \(Int(gapSeconds))s)")
+            Text("\(Int(gapSeconds))초 넘게 조용한 곳을 기준으로 대화 \(sections.count)개를 찾았습니다.")
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(sections) { section in
                 sectionRelabelRow(
@@ -5066,11 +5100,13 @@ private struct CmdsPanel: View {
                 .background(Color(NSColor.controlBackgroundColor))
                 .cornerRadius(AppUI.tightRadius)
             }
-            Button("Apply all") {
+            Button("모두 적용") {
                 applyAllSections()
             }
             .keyboardShortcut(.defaultAction)
         }
+        // A name added in 저장된 화자 shows up the next time this opens.
+        .task { savedSpeakers = Database.shared.savedSpeakers() }
     }
 
     private func sectionRelabelRow(section: Database.CmdsSection,
@@ -5095,7 +5131,7 @@ private struct CmdsPanel: View {
                     }
                     .padding(.bottom, 4)
                 }
-                Button("Apply") {
+                Button("적용") {
                     applySection(section)
                 }
                 .fixedSize()
@@ -5111,7 +5147,7 @@ private struct CmdsPanel: View {
                 get: { sectionMap[key] ?? "" },
                 set: { sectionMap[key] = $0 }
             )) {
-                Text("(keep)").tag("")
+                Text("(그대로)").tag("")
                 ForEach(savedSpeakers) { sp in
                     Text(sp.isSelf ? "★ \(sp.name)" : sp.name).tag(sp.name)
                 }
@@ -6126,7 +6162,8 @@ private struct AddSlotSheet: View {
 
 // MARK: - Speakers Manager Sheet
 
-private struct SpeakersManagerSheet: View {
+/// Saved speakers: the roster the speaker strips offer, and who is "me".
+struct SpeakersManagerSheet: View {
     @ObservedObject var store: FileStore
     let dismiss: () -> Void
 
@@ -6136,10 +6173,10 @@ private struct SpeakersManagerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Saved speakers").font(.headline)
+            Text("저장된 화자").font(.headline)
 
             if speakers.isEmpty {
-                Text("No saved speakers yet.")
+                Text("아직 저장된 화자가 없습니다.")
                     .foregroundStyle(.secondary)
             } else {
                 List {
@@ -6150,7 +6187,7 @@ private struct SpeakersManagerSheet: View {
                                 .foregroundStyle(sp.isSelf ? .blue : .secondary)
                             Text(sp.name)
                             if sp.isSelf {
-                                Text("self").font(.caption2).foregroundStyle(.secondary)
+                                Text("나").font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Button(role: .destructive) {
@@ -6170,10 +6207,11 @@ private struct SpeakersManagerSheet: View {
 
             Divider()
             HStack {
-                IMETextField("New speaker name", text: $newName)
+                IMETextField("새 화자 이름", text: $newName)
                     .textFieldStyle(.roundedBorder)
-                Toggle("Self", isOn: $newIsSelf)
-                Button("Add") {
+                Toggle("나", isOn: $newIsSelf)
+                    .help("내 목소리 — 이 사람의 말은 오른쪽 말풍선으로 보입니다.")
+                Button("추가") {
                     IMETextField.finishEditing()
                     let name = newName
                     let isSelf = newIsSelf
@@ -6188,7 +6226,7 @@ private struct SpeakersManagerSheet: View {
 
             HStack {
                 Spacer()
-                Button("Done") { dismiss() }
+                Button("완료") { dismiss() }
                     .keyboardShortcut(.defaultAction)
             }
         }

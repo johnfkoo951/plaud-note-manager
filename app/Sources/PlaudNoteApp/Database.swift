@@ -213,6 +213,9 @@ struct IntegratedContentVM: Hashable {
     let label: String  // e.g. "gpt-5.6-sol__integrated"
     let transcript: String
     let summary: String
+    /// Verification notes — names, content, speaker attribution, logic.
+    /// Empty for finals made before the templates asked for them.
+    var review: String = ""
 }
 
 /// Content-reuse mark (`note_reuse` row): channel × status × note.
@@ -1580,11 +1583,14 @@ final class Database: @unchecked Sendable {
         let transcript = Self.stripFrontmatter(
             (try? String(contentsOf: transcriptURL, encoding: .utf8)) ?? "")
         guard !summary.isEmpty || !transcript.isEmpty else { return nil }
+        let reviewURL = URL(fileURLWithPath: summaryURL.path
+            .replacingOccurrences(of: ".summary.md", with: ".review.md"))
         return IntegratedContentVM(
             fileID: fileID,
             label: summaryURL.lastPathComponent.replacingOccurrences(of: ".summary.md", with: ""),
             transcript: transcript,
-            summary: summary
+            summary: summary,
+            review: Self.stripFrontmatter((try? String(contentsOf: reviewURL, encoding: .utf8)) ?? "")
         )
     }
 

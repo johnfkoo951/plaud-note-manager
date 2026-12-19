@@ -78,6 +78,8 @@ def integrated_paths(file_id: str, *, model: str, template: str) -> dict[str, Pa
         "all": base / f"{stem}.md",
         "transcript": base / f"{stem}.transcript.md",
         "summary": base / f"{stem}.summary.md",
+        # Verification notes (names, content, logic); only when the template asks.
+        "review": base / f"{stem}.review.md",
     }
 
 

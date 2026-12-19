@@ -137,6 +137,90 @@ def _hint(storage: Storage, file_id: str) -> str:
     return " ".join(filter(None, parts))
 
 
+def plaud_name_matches(
+    storage: Storage, file_id: str, *, min_share: float = 0.34
+) -> tuple[list[tuple[str, int]], list[dict[str, Any]]]:
+    """Who Plaud says is talking, lined up against the CMDS speaker numbers.
+
+    Returns ``(named, matches)``: the real names on the Plaud transcript with
+    their line counts — names the user set there, or Plaud's voice ID — and,
+    for each CMDS speaker, the Plaud name sharing the most of its speaking
+    time. A match below `min_share` keeps its best guess but is marked weak.
+    Mirrors the app's `SpeakerSamples.plaudMatches`.
+    """
+    from .relabel import is_placeholder
+
+    content = storage.get_content_row(file_id)
+    plaud = json.loads(content["transcript"] or "[]") if content else []
+    named_counts: dict[str, int] = {}
+    reference: list[tuple[str, int, int]] = []
+    for seg in plaud:
+        name = (seg.get("speaker") or seg.get("original_speaker") or "").strip()
+        if not name or is_placeholder(name):
+            continue
+        named_counts[name] = named_counts.get(name, 0) + 1
+        start = int(seg.get("start_time") or 0)
+        reference.append((name, start, max(start, int(seg.get("end_time") or start))))
+    named = sorted(named_counts.items(), key=lambda kv: kv[1], reverse=True)
+
+    row = storage.get_cmds_transcript(file_id)
+    segs = json.loads(row["segments"] or "[]") if row else []
+    overlap: dict[str, dict[str, int]] = {}
+    total: dict[str, int] = {}
+    reference.sort(key=lambda r: r[1])
+    for seg in segs:
+        speaker = (seg.get("speaker") or "").strip()
+        start = int(seg.get("start_ms") or 0)
+        end = max(start, int(seg.get("end_ms") or start))
+        if not speaker or end <= start:
+            continue
+        total[speaker] = total.get(speaker, 0) + end - start
+        for name, r_start, r_end in reference:
+            if r_start >= end:
+                break
+            shared = min(end, r_end) - max(start, r_start)
+            if shared > 0:
+                bucket = overlap.setdefault(speaker, {})
+                bucket[name] = bucket.get(name, 0) + shared
+
+    matches = []
+    for speaker in sorted(total):
+        by_name = overlap.get(speaker) or {}
+        if not by_name:
+            continue
+        name, shared = max(by_name.items(), key=lambda kv: kv[1])
+        if name == speaker:
+            continue
+        share = shared / total[speaker]
+        matches.append(
+            {
+                "speaker": speaker,
+                "name": name,
+                "share": round(share, 2),
+                "strong": share >= min_share,
+            }
+        )
+    return named, matches
+
+
+def speaker_hints_text(storage: Storage, file_id: str) -> str:
+    """The speaker clues for the final-transcript prompt, as plain lines."""
+    named, matches = plaud_name_matches(storage, file_id)
+    if not named:
+        return "(없음 — Plaud 전사의 화자도 번호뿐)"
+    lines = [
+        "Plaud 전사에 이름이 붙은 화자 (사용자가 Plaud에서 지정한 실명 — 사람 자체는 신뢰, "
+        "줄 단위 구분은 부정확할 수 있음): "
+        + ", ".join(f"{name}({count}줄)" for name, count in named)
+    ]
+    if matches:
+        lines.append("CMDS 화자 ↔ Plaud 이름 (같은 시간대에 말한 비율):")
+        for m in matches:
+            weak = "" if m["strong"] else " — 약함, 발화 내용으로 확인"
+            lines.append(f"- {m['speaker']} → {m['name']} ({round(m['share'] * 100)}%{weak})")
+    return "\n".join(lines)
+
+
 def parse_proposal(raw: str) -> list[dict[str, Any]]:
     """Extract the JSON array from model output (fences/prose tolerated)."""
     match = re.search(r"\[.*\]", raw, re.DOTALL)

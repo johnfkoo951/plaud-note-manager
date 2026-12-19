@@ -148,12 +148,19 @@ struct SpeakerNamingBar: View {
     @State private var naming = SpeakerNamingVM()
     @State private var names: [String: String] = [:]
     @State private var roster: [Database.Speaker] = []
+    @State private var rosterRevision = 0
     @State private var editing = false
 
     private struct LoadKey: Equatable {
         let fileID: String
         let transcript: String
         let proposal: [SpeakerProposalVM]
+        let rosterRevision: Int
+    }
+
+    private var loadKey: LoadKey {
+        LoadKey(fileID: fileID, transcript: transcript, proposal: proposal,
+                rosterRevision: rosterRevision)
     }
 
     private var proposal: [SpeakerProposalVM] {
@@ -175,15 +182,18 @@ struct SpeakerNamingBar: View {
     var body: some View {
         Group {
             if naming.rows.isEmpty {
-                EmptyView()
+                // Not EmptyView: `.task` on an EmptyView never runs, so the
+                // bar would never load and stay hidden for good. A zero-height
+                // clear view gives the task something to attach to.
+                Color.clear.frame(height: 0)
             } else if editing || naming.hasPlaceholders {
                 editor
             } else {
                 summary
             }
         }
-        .task(id: LoadKey(fileID: fileID, transcript: transcript, proposal: proposal)) {
-            let key = LoadKey(fileID: fileID, transcript: transcript, proposal: proposal)
+        .task(id: loadKey) {
+            let key = loadKey
             let loaded = await Task.detached(priority: .userInitiated) {
                 let segments = Database.shared.speakerSegmentsJSON(for: key.fileID)
                 return (
@@ -214,25 +224,13 @@ struct SpeakerNamingBar: View {
     // MARK: Collapsed
 
     private var summary: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "person.2")
-                .foregroundStyle(.secondary)
-            Text("화자")
-                .font(AppUI.sectionFont)
-                .foregroundStyle(.secondary)
-            Text(labels.joined(separator: " · "))
-                .font(AppUI.metaFont)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 4)
+        SpeakerSummaryRow(labels: labels) {
+            SavedSpeakersButton(store: store) { rosterRevision &+= 1 }
             Button("이름 바꾸기") { editing = true }
                 .buttonStyle(.borderless)
                 .font(AppUI.metaFont)
                 .help("이름을 고치거나 서로 바꿉니다. CMDS 전사와 모든 최종본에 함께 반영됩니다.")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: AppUI.tightRadius))
     }
 
     // MARK: Expanded
@@ -258,6 +256,7 @@ struct SpeakerNamingBar: View {
                     .font(AppUI.metaFont)
                     .help("발화 내용과 용어집을 보고 모델이 이름을 추천합니다 (모델 호출 1회).")
                 }
+                SavedSpeakersButton(store: store) { rosterRevision &+= 1 }
                 if editing && !naming.hasPlaceholders {
                     Button("닫기") {
                         names = SpeakerRecommender.prefill(naming.rows)
@@ -371,5 +370,54 @@ struct SpeakerNamingBar: View {
             get: { names[label] ?? "" },
             set: { names[label] = $0 }
         )
+    }
+}
+
+/// The collapsed speaker strip — identical above the Plaud, CMDS and 최종본
+/// transcripts: who speaks here, then that panel's actions.
+struct SpeakerSummaryRow<Actions: View>: View {
+    let labels: [String]
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "person.2")
+                .foregroundStyle(.secondary)
+            Text("화자")
+                .font(AppUI.sectionFont)
+                .foregroundStyle(.secondary)
+            Text(labels.joined(separator: " · "))
+                .font(AppUI.metaFont)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(labels.joined(separator: ", "))
+            Spacer(minLength: 4)
+            actions()
+        }
+        .panelStripBackground()
+    }
+}
+
+/// Opens the saved-speaker list (the roster the ▾ menus offer, and who counts
+/// as "me" for the right-hand bubbles) from whichever strip you are on.
+struct SavedSpeakersButton: View {
+    @ObservedObject var store: FileStore
+    var onDone: () -> Void = {}
+
+    @State private var open = false
+
+    var body: some View {
+        Button { open = true } label: {
+            Label("저장된 화자", systemImage: "person.crop.rectangle.stack")
+        }
+        .buttonStyle(.borderless)
+        .font(AppUI.metaFont)
+        .help("저장된 화자 목록 — ▾ 메뉴에 나오고, ‘나’로 표시한 사람은 오른쪽 말풍선이 됩니다.")
+        .sheet(isPresented: $open) {
+            SpeakersManagerSheet(store: store) {
+                open = false
+                onDone()
+            }
+        }
     }
 }

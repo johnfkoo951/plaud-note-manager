@@ -3338,6 +3338,7 @@ def cmds_integrate(
         model_id=model_id,
         # Glossary + roster, so names and family nicknames come out right.
         transcription_context=load_transcription_context(hint=_hint(storage, file_id)),
+        speaker_hints=inputs["speaker_hints"],
     )
     console.print(
         f"[green]saved[/green] all={paths['all'].name}, "

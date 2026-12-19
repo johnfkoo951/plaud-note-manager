@@ -28,6 +28,10 @@ _SUM_RE = re.compile(
     r"===SUMMARY_BEGIN===\s*(.*?)\s*===SUMMARY_END===",
     re.DOTALL,
 )
+_REVIEW_RE = re.compile(
+    r"===REVIEW_BEGIN===\s*(.*?)\s*===REVIEW_END===",
+    re.DOTALL,
+)
 
 # Written in place of a section the reply did not have, so the slot still
 # shows something. Readers that pass a transcript on treat it as absent.
@@ -44,6 +48,9 @@ def split_integrated(raw: str) -> tuple[str, str]:
     format appears, keep the model output as summary text and leave transcript
     empty so callers can still show the raw result.
     """
+    # The review block can sit anywhere — after the legacy marker it would
+    # otherwise end up inside the transcript.
+    raw = _REVIEW_RE.sub("", raw)
     ft = _FT_RE.search(raw)
     su = _SUM_RE.search(raw)
     if ft or su:
@@ -56,6 +63,24 @@ def split_integrated(raw: str) -> tuple[str, str]:
         return transcript.strip(), summary.strip()
 
     return "", raw.strip()
+
+
+def integrate_timeout(cmds_transcript: str, plaud_transcript: str) -> int:
+    """Seconds to give the model for one integrate run.
+
+    The reply rewrites the whole transcript, so its length — and the time it
+    takes — grows with the recording. A flat 10 minutes cut off a two-hour
+    Bible study (≈120k characters in) halfway. Ten minutes at least, one more
+    second per 60 input characters, an hour at most.
+    """
+    chars = len(cmds_transcript) + len(plaud_transcript)
+    return max(600, min(3600, 600 + chars // 60))
+
+
+def split_review(raw: str) -> str:
+    """The verification notes (names, content, logic), or "" when absent."""
+    match = _REVIEW_RE.search(raw)
+    return match.group(1).strip() if match else ""
 
 
 def collect_inputs(storage: Any, file_id: str) -> dict[str, str]:
@@ -102,6 +127,8 @@ def collect_inputs(storage: Any, file_id: str) -> dict[str, str]:
             blocks.append(f"### Template {i + 1}\n\n{body}")
         plaud_summaries = "\n\n".join(blocks) or "(없음)"
 
+    from .dual_speakers import speaker_hints_text
+
     return {
         "cmds_transcript": cmds_text,
         "plaud_transcript": plaud_text,
@@ -109,6 +136,8 @@ def collect_inputs(storage: Any, file_id: str) -> dict[str, str]:
         "title": title,
         "keywords": keywords,
         "speakers": speakers,
+        # Names the user gave speakers on Plaud, matched to CMDS numbers.
+        "speaker_hints": speaker_hints_text(storage, file_id),
     }
 
 
@@ -125,6 +154,7 @@ def integrate(
     speakers: str = "",
     model_id: str = "",
     transcription_context: str = "",
+    speaker_hints: str = "",
 ) -> dict[str, Path]:
     """Run the integrated prompt and persist all/transcript/summary outputs."""
     template = load_template(template_name)
@@ -137,11 +167,17 @@ def integrate(
         plaud_transcript=plaud_transcript,
         plaud_summaries=plaud_summaries,
         transcription_context=transcription_context or "(없음)",
+        speaker_hints=speaker_hints or "(없음)",
     )
     output_model = model_id or model
     error_path = integrated_error_path(file_id, model=output_model, template=template_name)
     try:
-        response = run_model(model, prompt, model_id=model_id or None)
+        response = run_model(
+            model,
+            prompt,
+            model_id=model_id or None,
+            timeout=integrate_timeout(cmds_transcript, plaud_transcript),
+        )
     except Exception as exc:
         # Kept beside the slot's outputs so the app can say why this slot
         # failed, even when Generate All ran several at once.
@@ -170,5 +206,13 @@ def integrate(
         front.replace("kind: integrated", "kind: summary") + (summary or NO_SUMMARY),
         encoding="utf-8",
     )
+    review = split_review(response)
+    if review:
+        paths["review"].write_text(
+            front.replace("kind: integrated", "kind: review") + review, encoding="utf-8"
+        )
+    else:
+        # A rerun without a review must not leave the previous one standing.
+        paths["review"].unlink(missing_ok=True)
     error_path.unlink(missing_ok=True)
     return paths
