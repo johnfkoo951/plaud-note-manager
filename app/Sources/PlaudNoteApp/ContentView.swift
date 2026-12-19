@@ -1155,6 +1155,10 @@ private struct SettingsSheet: View {
                         }
                     }
 
+                    section("Plaud 전사 사전 (Hotwords)") {
+                        PlaudHotwordsSettings(store: store)
+                    }
+
                     section("Metadata") {
                         settingsRow("Metadata model") {
                             Picker("", selection: Binding(
@@ -1875,6 +1879,8 @@ private struct FileListView: View {
     /// File currently picking a destination folder via the swipe "Move…"
     /// action (nil = sheet closed).
     @State private var moveTarget: MoveSheetTarget?
+    /// A recording in the trash waiting for "delete for good" confirmation.
+    @State private var purgeTarget: MoveSheetTarget?
     /// Persisted search scope: false = 파일명, true = 전체내용. Mirrored into the
     /// store so the filter/debounce logic can read it off the main actor.
     @AppStorage("searchScope") private var searchScopeContent: Bool = false
@@ -2082,11 +2088,26 @@ private struct FileListView: View {
                             Button("Transcribe with ElevenLabs") {
                                 Task { await store.transcribeWithElevenLabs(file.id) }
                             }
+                            Divider()
+                            // Plaud 4.0's trash: restorable until deleted
+                            // for good from the trash itself.
+                            if file.isTrash {
+                                Button("휴지통에서 복원") {
+                                    Task { await store.restoreFromTrash(file.id) }
+                                }
+                                Button("영구 삭제…", role: .destructive) {
+                                    purgeTarget = MoveSheetTarget(id: file.id)
+                                }
+                            } else {
+                                Button("휴지통으로 이동", role: .destructive) {
+                                    Task { await store.moveToTrash(file.id) }
+                                }
+                            }
                         }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             // Toggle archived <-> unused via the existing
-                            // usage-status path. No delete swipe: Plaud has
-                            // no server delete API.
+                            // usage-status path. Trash lives in the context
+                            // menu, never on a full swipe.
                             let isArchived = ArchiveVisibility.isArchived(file.usageStatus)
                             Button {
                                 Task {
@@ -2172,6 +2193,22 @@ private struct FileListView: View {
         }
         .sheet(item: $moveTarget) { target in
             MoveToFolderSheet(store: store, fileID: target.id) { moveTarget = nil }
+        }
+        .confirmationDialog(
+            "Plaud에서 영구 삭제할까요?",
+            isPresented: Binding(
+                get: { purgeTarget != nil },
+                set: { if !$0 { purgeTarget = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: purgeTarget
+        ) { target in
+            Button("영구 삭제", role: .destructive) {
+                Task { await store.purgeFromTrash(target.id) }
+            }
+            Button("취소", role: .cancel) {}
+        } message: { _ in
+            Text("오디오·전사·요약이 Plaud에서 지워지며 되돌릴 수 없습니다. 이 앱의 CMDS 전사와 최종본 파일은 남습니다.")
         }
         // Selecting a recording dismisses the auto-classify undo banner.
         .onChange(of: store.selectedID) { _, _ in
@@ -4756,11 +4793,11 @@ private struct PlaudPanel: View {
 
 // MARK: - Plaud Speaker Rename Sheet
 
-/// Rename speakers in the **Plaud server** transcript. Lists the distinct
-/// speaker labels of the currently displayed transcript, each with a field
-/// prefilled with the current name. Apply runs
-/// `plaud plaud-relabel <id> OLD=NEW …` and then re-fetches detail so the
-/// UI reflects the server-side rename.
+/// Rename speakers on the **Plaud server** the way Plaud Web 4.0 does: the
+/// transcript and its polished copy, the names inside Plaud's summary (unless
+/// turned off), and Plaud's name suggestions. Lists the distinct speaker
+/// labels of the displayed transcript, each prefilled with the current name.
+/// Apply runs `plaud plaud-relabel <id> OLD=NEW … --json`, then re-fetches.
 private struct PlaudSpeakerRenameSheet: View {
     @ObservedObject var store: FileStore
     let fileID: String
@@ -4770,6 +4807,9 @@ private struct PlaudSpeakerRenameSheet: View {
     /// Target name per raw speaker label, prefilled with the current name.
     @State private var names: [String: String] = [:]
     @State private var roster: [Database.Speaker] = []
+    /// Plaud Web rewrites the names in the summary too; on by default.
+    @State private var includeSummary = true
+    @State private var resultLine: String?
 
     private var isRunning: Bool { store.plaudRelabelingIDs.contains(fileID) }
 
@@ -4789,7 +4829,8 @@ private struct PlaudSpeakerRenameSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Plaud 화자 이름 바꾸기").font(.headline)
-            Text("Plaud 서버의 전사에서 이름을 바꾸고 로컬 사본을 다시 받아옵니다. CMDS 전사와 최종본은 그대로입니다.")
+            Text("Plaud 웹과 같이 전사·다듬은 전사의 이름을 바꾸고, 새 이름은 Plaud 이름 제안에 넣습니다. "
+                 + "CMDS 전사와 최종본은 그대로입니다.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4817,12 +4858,23 @@ private struct PlaudSpeakerRenameSheet: View {
                 }
             }
 
+            Toggle("Plaud 요약의 이름도 바꾸기", isOn: $includeSummary)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .disabled(isRunning)
+                .help("요약 본문에서 같은 이름을 통째로만 바꿉니다(화자1은 바꾸고 화자10은 그대로).")
+
             HStack {
                 if isRunning {
                     ProgressView().controlSize(.small)
                     Text("Plaud에서 바꾸는 중…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if let resultLine {
+                    Text(resultLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
                 Spacer()
                 Button("취소") { dismiss() }
@@ -4840,17 +4892,29 @@ private struct PlaudSpeakerRenameSheet: View {
             }
             roster = Database.shared.savedSpeakers()
         }
+        .task { await store.loadPlaudSpeakerNames() }
     }
 
-    /// The same ▾ as the speaker strip: pick a saved speaker for this label.
+    /// The same ▾ as the speaker strip: pick a saved speaker for this label,
+    /// or a name Plaud already knows from earlier renames.
     private func rosterMenu(_ raw: String) -> some View {
-        Menu {
-            if roster.isEmpty {
+        let rosterNames = Set(roster.map(\.name))
+        let plaudNames = store.plaudSpeakerNames.filter { !rosterNames.contains($0) }
+        return Menu {
+            if roster.isEmpty && plaudNames.isEmpty {
                 Text("저장된 화자가 없습니다")
-            } else {
+            }
+            if !roster.isEmpty {
                 Section("저장된 화자") {
                     ForEach(roster) { sp in
                         Button(sp.isSelf ? "★ \(sp.name)" : sp.name) { names[raw] = sp.name }
+                    }
+                }
+            }
+            if !plaudNames.isEmpty {
+                Section("Plaud 이름 제안") {
+                    ForEach(plaudNames.prefix(30), id: \.self) { name in
+                        Button(name) { names[raw] = name }
                     }
                 }
             }
@@ -4863,7 +4927,7 @@ private struct PlaudSpeakerRenameSheet: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(isRunning)
-        .help("저장된 화자에서 고르기")
+        .help("저장된 화자나 Plaud 이름 제안에서 고르기")
     }
 
     private func binding(for raw: String) -> Binding<String> {
@@ -4879,8 +4943,13 @@ private struct PlaudSpeakerRenameSheet: View {
         guard !mapping.isEmpty else { return }
         Task {
             // Failure surfaces via store.lastCommandError (alert in
-            // ContentView); the sheet closes either way after the run.
-            await store.relabelPlaudSpeakers(fileID, mapping: mapping)
+            // ContentView). On success the sheet shows what changed briefly.
+            let result = await store.relabelPlaudSpeakers(
+                fileID, mapping: mapping, includeSummary: includeSummary)
+            if let result {
+                resultLine = result.summaryLine
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
             dismiss()
         }
     }

@@ -1435,6 +1435,7 @@ final class FileStore: ObservableObject {
         guard Database.shared.markSeen(fileID: fileID) == nil else { return }
         masterFiles[idx].file.seenAt = Int64(Date().timeIntervalSince1970)
         applyFilter(sidebar: sidebar, search: search)
+        markReadOnPlaud(fileID)
     }
 
     /// Toggle the LOCAL-ONLY star flag. Optimistic: writes locally and flips
@@ -1621,21 +1622,9 @@ final class FileStore: ObservableObject {
     /// File IDs waiting on a model speaker-name proposal.
     @Published var speakerProposingIDs: Set<String> = []
 
-    /// Rename speakers in the Plaud SERVER transcript via
-    /// `plaud plaud-relabel <id> OLD=NEW …` (the CLI refreshes the local
-    /// cache), then re-fetch detail so the UI shows the renamed labels.
-    func relabelPlaudSpeakers(_ fileID: String, mapping: [String: String]) async {
-        let pairs = mapping.compactMap { old, new -> String? in
-            let trimmed = new.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed != old else { return nil }
-            return "\(old)=\(trimmed)"
-        }
-        guard !pairs.isEmpty else { return }
-        plaudRelabelingIDs.insert(fileID)
-        defer { plaudRelabelingIDs.remove(fileID) }
-        await runPlaud(args: ["plaud-relabel", fileID] + pairs.sorted())
-        await refetchDetail(fileID)
-    }
+    /// Names Plaud suggests when naming a speaker (`speaker-names`); the
+    /// rename sheet offers them next to the local roster. FileStore+Plaud4.
+    @Published var plaudSpeakerNames: [String] = []
 
     func addSpeaker(name: String, isSelf: Bool) async {
         var args = ["speaker-add", name]
