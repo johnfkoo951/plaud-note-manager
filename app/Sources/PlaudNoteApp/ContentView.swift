@@ -1026,7 +1026,9 @@ private struct SettingsSheet: View {
                              + "(Claude Max · ChatGPT · Google · SuperGrok — no API cost; "
                              + "the matching API-key env var is hidden from the CLI). "
                              + "API mode uses the env key shown next to each row. "
-                             + "Presets are read from the CMDS API Information folder.")
+                             + "The model id applies to both (the CLI gets --model / -m; empty = "
+                             + "the CLI's default). Presets are read from the CMDS API Information "
+                             + "folder; /api-model-sync updates these ids when a newer one is verified.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

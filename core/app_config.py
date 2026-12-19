@@ -30,12 +30,13 @@ DEFAULT_CONFIG: dict = {
         "grok": "cli",
     },
     "models": {
-        # Used only when backend = api. CLI mode picks whatever the CLI
-        # defaults to.
-        "claude": "claude-fable-5",
-        "codex": "gpt-5.6-sol",
+        # Used by both backends: the API request's model, and the CLI's
+        # --model / -m (core.summarize.MODEL_FLAGS). Empty = the CLI default.
+        # /api-model-sync keeps these current (verified 2026-12-20).
+        "claude": "claude-fable-5-2",
+        "codex": "gpt-6.2-sol",
         "gemini": "gemini-3.1-pro-preview",
-        "grok": "grok-4.6",
+        "grok": "grok-4.7",
     },
     "paths": {
         # Empty string = fall back to the project default.

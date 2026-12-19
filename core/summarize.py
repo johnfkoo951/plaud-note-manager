@@ -40,6 +40,11 @@ MODEL_COMMANDS: dict[str, list[str]] = {
 # Models whose CLI takes the prompt as an argument instead of stdin.
 PROMPT_AS_ARG = {"grok", "gemini"}
 
+# How each CLI is told which model to use, and where the flag goes (after the
+# subcommand for codex). Settings' model id used to reach the API backends
+# only, so a CLI ran its own default whatever Settings showed (2026-12-20).
+MODEL_FLAGS: dict[str, str] = {"claude": "--model", "codex": "-m", "gemini": "-m", "grok": "-m"}
+
 # macOS ARG_MAX is 1 MiB shared with the environment; leave generous headroom.
 PROMPT_ARG_LIMIT = 700_000
 
@@ -295,7 +300,9 @@ def run_model(
         raise ModelNotInstalled(f"unknown backend: {backend}")
     try:
         if backend == "cli":
-            return _run_cli(model, prompt, timeout=timeout)
+            return _run_cli(
+                model, prompt, timeout=timeout, model_id=model_id or app_config.model_id_for(model)
+            )
         reply = _run_api(model, prompt, model_id=model_id, timeout=timeout)
     except ModelCallError:
         raise
@@ -335,7 +342,17 @@ def _cli_reason(proc: subprocess.CompletedProcess[str], *, prompt: str = "") -> 
     return REASON_UNKNOWN
 
 
-def _run_cli(model: str, prompt: str, *, timeout: int) -> str:
+def cli_argv(model: str, binary: str, model_id: str = "") -> list[str]:
+    """The vendor CLI's argv before the prompt, with the chosen model."""
+    argv = [binary, *MODEL_COMMANDS[model][1:]]
+    flag = MODEL_FLAGS.get(model)
+    if flag and model_id.strip():
+        at = 2 if model == "codex" else 1  # `codex exec -m …`; others: right after the binary
+        argv[at:at] = [flag, model_id.strip()]
+    return argv
+
+
+def _run_cli(model: str, prompt: str, *, timeout: int, model_id: str = "") -> str:
     cmd = MODEL_COMMANDS.get(model)
     if not cmd:
         if _api_key_env(model):
@@ -344,7 +361,7 @@ def _run_cli(model: str, prompt: str, *, timeout: int) -> str:
     binary = _resolve_binary(model, cmd[0])
     if not binary:
         raise ModelNotInstalled(f"`{cmd[0]}` CLI not on PATH. Install it or switch backend to api.")
-    argv = [binary, *cmd[1:]]
+    argv = cli_argv(model, binary, model_id)
     stdin_input: str | None = prompt
     env = None
     if model in PROMPT_AS_ARG:

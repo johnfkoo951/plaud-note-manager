@@ -3995,11 +3995,15 @@ def config_backend(model: str, backend: str) -> None:
 
 @safe_command(name="config-model")
 def config_model(model: str, model_id: str) -> None:
-    """Pin the model id used in API mode (e.g. claude-opus-4-5, gpt-5)."""
+    """Pin the model id for a provider (e.g. claude-fable-5-2, gpt-6.2-sol).
+
+    Both backends use it: the API request's model, and the vendor CLI's
+    --model / -m. An empty id lets the CLI pick its own default.
+    """
     from core import app_config
 
     app_config.set_model_id(model, model_id)
-    console.print(f"[green]ok[/green] {model} api model id -> {model_id}")
+    console.print(f"[green]ok[/green] {model} model id -> {model_id or '(CLI default)'}")
 
 
 @safe_command(name="config-path")

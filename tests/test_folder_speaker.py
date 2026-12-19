@@ -185,3 +185,26 @@ def test_claude_cli_still_uses_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert captured["kwargs"]["input"] == "hello"
     assert "hello" not in captured["argv"]
+
+
+def test_cli_argv_carries_the_model_chosen_in_settings() -> None:
+    from core.summarize import cli_argv
+
+    assert cli_argv("claude", "claude", "claude-fable-5-2") == [
+        "claude",
+        "--model",
+        "claude-fable-5-2",
+        "--print",
+    ]
+    assert cli_argv("codex", "codex", "gpt-6.2-sol") == [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.2-sol",
+        "--skip-git-repo-check",
+    ]
+    grok = cli_argv("grok", "grok", "grok-4.7")
+    assert grok[:3] == ["grok", "-m", "grok-4.7"] and grok[-1] == "-p"
+    assert cli_argv("gemini", "gemini", "x")[-1] == "-p"  # the prompt still goes last
+    # No id: the CLI keeps its own default, as before.
+    assert cli_argv("claude", "claude", "") == ["claude", "--print"]
