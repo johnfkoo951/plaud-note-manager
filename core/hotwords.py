@@ -114,17 +114,25 @@ def parse_confirmed_entries(text: str) -> list[GlossaryEntry]:
 def hotword_candidates(entry: GlossaryEntry) -> list[HotwordCandidate]:
     """Which spellings from one glossary line should Plaud's vocabulary hold.
 
-    Baseline: the canonical spelling only. See the TODO below.
+    - the canonical spelling, as a plain hotword;
+    - each 오류 as a correction pair (Plaud rewrites the misheard spelling to
+      the canonical one in its own transcripts) — this is what a confirmed
+      error line is for;
+    - each 호칭 of two characters or more as a plain hotword, so a name said
+      the short way is heard too. One-syllable call names are left out: they
+      would bias ordinary words.
+
+    Every kind (인물, 장소·기관, 용어) contributes; the review queue never does
+    (see parse_confirmed_entries). Decided 2026-12-20.
     """
-    candidates = [HotwordCandidate(word=entry.term, source_term=entry.term)]
-    # TODO(user): decide what else one glossary line contributes. Options:
-    #   - each 오류 as a correction pair: HotwordCandidate(word=entry.term,
-    #     replaced_word=error, source_term=entry.term) — Plaud then rewrites
-    #     the misheard spelling to the right one in its own transcripts;
-    #   - each 호칭 as a plain hotword (the account already holds short call
-    #     names added by hand) — helps names said the short way, but one-
-    #     syllable aliases may also bias ordinary words;
-    #   - skip some kinds (e.g. only 인물/장소·기관, not 용어).
+    term = entry.term.strip()
+    candidates = [HotwordCandidate(word=term, source_term=term)]
+    for error in entry.errors:
+        if normalize(error) and normalize(error) != normalize(term):
+            candidates.append(HotwordCandidate(word=term, replaced_word=error, source_term=term))
+    for alias in entry.aliases:
+        if len(alias.strip()) >= 2 and normalize(alias) != normalize(term):
+            candidates.append(HotwordCandidate(word=alias.strip(), source_term=term))
     return candidates
 
 
@@ -166,6 +174,5 @@ def diff(entries: list[GlossaryEntry], plaud_items: list[dict[str, Any]]) -> Hot
 
 
 def fetch_plaud_hotwords(client: Any) -> list[dict[str, Any]]:
-    """GET the workspace's hotwords (4.0 only). Read-only."""
-    data = (client._get_json(HOTWORDS_LIST_PATH).get("data") or {}).get("items") or []
-    return [item for item in data if isinstance(item, dict)]
+    """GET the workspace's hotwords (4.0 only, every page). Read-only."""
+    return client.hotwords()

@@ -472,11 +472,13 @@ def test_rename_file_leaves_a_differently_named_wrapper_alone() -> None:
 
 def test_speaker_rename_updates_transcript_and_polished_copy() -> None:
     patches: list[dict[str, Any]] = []
+    names: list[dict[str, Any]] = []
     client, _ = make_client(
         {
             f"GET /file-app/v4/files/detail/of_{LEGACY}": detail_route,
             **{f"GET /file-app/v4/files/contents/{c}": contents_route for c in CONTENTS},
             f"PATCH /file-app/v4/files/update/content/of_{LEGACY}": lambda r: patches.append(json.loads(r.content)) or ok({"version_ms": 99}),
+            "POST /file-app/v4/speaker/names": lambda r: names.append(json.loads(r.content)) or ok({}),
         },
         api_version="v4",
     )
@@ -484,10 +486,13 @@ def test_speaker_rename_updates_transcript_and_polished_copy() -> None:
     changed = client.rename_transcript_speakers(LEGACY, {"화자1": "진행자"})
 
     assert changed == 1
+    # The summary here does not name 화자1, so only the two transcripts change.
     assert [p["object_id"] for p in patches] == ["o_t", "o_p"]
-    assert patches[0]["has_replaced_speaker"] is True
-    assert "has_replaced_speaker" not in patches[1]  # server: TRANSCRIPT only (-1800314)
+    # Plaud Web saves a plain rename without has_replaced_speaker (voiceprint
+    # labeling only), and the server refuses it off TRANSCRIPT (-1800314).
+    assert all("has_replaced_speaker" not in p for p in patches)
     assert [p["origin_version"] for p in patches] == [10, 11]
+    assert names[0]["names"][0]["name"] == "진행자"
     segments = json.loads(patches[0]["content"])
     assert segments[0]["speaker"] == "진행자"
     assert segments[0]["original_speaker"] == "화자1"

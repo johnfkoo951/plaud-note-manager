@@ -3136,12 +3136,20 @@ def speaker_rename_server(old_name: str, new_name: str) -> None:
 @safe_command(name="plaud-relabel")
 def plaud_relabel(
     file_id: str,
-    mapping: list[str] = typer.Argument(..., help="OLD=NEW pairs, e.g. 'Speaker 1=구요한'"),
+    mapping: list[str] = typer.Argument(..., help="OLD=NEW pairs, e.g. '화자1=한서진'"),
+    at: int = typer.Option(
+        None, "--at", help="rename only the segment starting at this ms (one pair)"
+    ),
+    summary: bool = typer.Option(
+        True, "--summary/--no-summary", help="also rewrite the names in Plaud's summary"
+    ),
+    json_out: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Rename speakers in the Plaud SERVER transcript of ONE file (web parity).
+    """Rename speakers on the Plaud SERVER the way Plaud Web 4.0 does.
 
-    PATCHes the full trans_result back like web.plaud.ai does, preserving
-    original_speaker, then refreshes the local content cache.
+    Every segment of each old name (or, with --at, one segment) in the
+    transcript and its polished copy, the names inside the summary, and the
+    new names join Plaud's name suggestions. Then refreshes the local cache.
     """
     pairs: dict[str, str] = {}
     for raw in mapping:
@@ -3151,14 +3159,215 @@ def plaud_relabel(
         pairs[old.strip()] = new.strip()
     cfg = load_config()
     with PlaudClient(cfg) as client:
-        changed = client.rename_transcript_speakers(file_id, pairs)
-        if not changed:
-            console.print("[yellow]no segments matched[/yellow] — nothing pushed")
-            return
-        # Refresh the local cache so the app reflects the server transcript.
-        content = client.file_content(file_id)
-    Storage().save_content(content, now=int(time.time()))
-    console.print(f"[green]relabeled[/green] {changed} segments in {file_id}")
+        result = client.rename_speakers(file_id, pairs, segment_start=at, summary=summary)
+        if result["transcript"] or result["polished"]:
+            # Refresh the local cache so the app reflects the server transcript.
+            content = client.file_content(file_id)
+            Storage().save_content(content, now=int(time.time()))
+    if json_out:
+        _emit_json({"status": "ok" if result["transcript"] else "no_match", **result})
+        return
+    if not result["transcript"]:
+        console.print("[yellow]no segments matched[/yellow] — nothing pushed")
+        return
+    extra = []
+    if result["polished"]:
+        extra.append(f"polished {result['polished']}")
+    if result["summary"]:
+        extra.append("summary")
+    if result["names"]:
+        extra.append("names " + ", ".join(result["names"]))
+    tail = f" ({'; '.join(extra)})" if extra else ""
+    console.print(f"[green]relabeled[/green] {result['transcript']} segments in {file_id}{tail}")
+
+
+@safe_command(name="speaker-names")
+def speaker_names_cmd(json_out: bool = typer.Option(False, "--json")) -> None:
+    """Names Plaud suggests when you name a speaker (Plaud 4.0), newest first."""
+    with PlaudClient(load_config()) as client:
+        names = client.speaker_names()
+    if json_out:
+        _emit_json({"names": names})
+        return
+    for item in names:
+        console.print(item.get("name") or "")
+
+
+@safe_command(name="speaker-name-delete")
+def speaker_name_delete_cmd(name: str, json_out: bool = typer.Option(False, "--json")) -> None:
+    """Remove one name from Plaud's speaker suggestions."""
+    with PlaudClient(load_config()) as client:
+        client.delete_speaker_name(name)
+    if json_out:
+        _emit_json({"status": "ok", "name": name})
+        return
+    console.print(f"[green]removed[/green] {name}")
+
+
+@safe_command(name="trash")
+def trash_cmd(file_id: str, json_out: bool = typer.Option(False, "--json")) -> None:
+    """Move a recording to Plaud's trash (restorable from the trash)."""
+    with PlaudClient(load_config()) as client:
+        client.trash_file(file_id)
+    Storage().set_trash(file_id, True, now=int(time.time()))
+    if json_out:
+        _emit_json({"status": "ok", "file_id": file_id})
+        return
+    console.print(f"[green]moved to trash[/green] {file_id}")
+
+
+@safe_command(name="restore")
+def restore_cmd(file_id: str, json_out: bool = typer.Option(False, "--json")) -> None:
+    """Bring a recording back from Plaud's trash to where it was."""
+    with PlaudClient(load_config()) as client:
+        client.restore_file(file_id)
+    Storage().set_trash(file_id, False, now=int(time.time()))
+    if json_out:
+        _emit_json({"status": "ok", "file_id": file_id})
+        return
+    console.print(f"[green]restored[/green] {file_id}")
+
+
+@safe_command(name="purge")
+def purge_cmd(
+    file_id: str,
+    yes: bool = typer.Option(False, "--yes", help="confirm: this cannot be undone"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Delete a recording in Plaud's trash for good — audio, transcript, summary."""
+    if not yes:
+        console.print("[red]refused[/red] — deleting for good cannot be undone; pass --yes")
+        raise typer.Exit(1)
+    with PlaudClient(load_config()) as client:
+        client.purge_file(file_id)
+    Storage().forget_file(file_id)
+    if json_out:
+        _emit_json({"status": "ok", "file_id": file_id})
+        return
+    console.print(f"[green]deleted for good[/green] {file_id}")
+
+
+@safe_command(name="mark-read")
+def mark_read_cmd(
+    file_ids: list[str] = typer.Argument(..., help="recordings opened here"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Clear Plaud's unread marks for recordings (Plaud 4.0)."""
+    with PlaudClient(load_config()) as client:
+        client.ack_read(file_ids)
+    if json_out:
+        _emit_json({"status": "ok", "count": len(file_ids)})
+        return
+    console.print(f"[green]marked read[/green] {len(file_ids)}")
+
+
+@safe_command(name="hotwords")
+def hotwords_cmd(json_out: bool = typer.Option(False, "--json")) -> None:
+    """List Plaud's transcription vocabulary (Hotwords, Plaud 4.0)."""
+    with PlaudClient(load_config()) as client:
+        items = client.hotwords()
+    rows = [
+        {
+            "id": item.get("id") or "",
+            "word": item.get("word") or "",
+            "replaced_word": item.get("replaced_word") or "",
+            "correction_count": int(item.get("correction_count") or 0),
+            "created_at": item.get("created_at"),
+        }
+        for item in items
+    ]
+    if json_out:
+        _emit_json({"items": rows})
+        return
+    for row in rows:
+        pair = f"{row['replaced_word']} → {row['word']}" if row["replaced_word"] else row["word"]
+        console.print(f"{pair}  [dim]교정 {row['correction_count']}회 · {row['id']}[/dim]")
+
+
+@safe_command(name="hotwords-add")
+def hotwords_add_cmd(
+    word: str,
+    replaces: str = typer.Option(
+        "", "--replaces", help="the misheard spelling Plaud should rewrite to WORD"
+    ),
+    language: str = typer.Option("", "--language", help="ko, en, ja… (default: guessed)"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Add one hotword (optionally a correction pair) to Plaud's vocabulary."""
+    with PlaudClient(load_config()) as client:
+        result = client.add_hotwords(
+            [{"word": word, "replaced_word": replaces, "language": language}]
+        )
+    if json_out:
+        _emit_json({"status": "ok", **result})
+        return
+    console.print(f"[green]added[/green] {replaces + ' → ' if replaces else ''}{word}")
+
+
+@safe_command(name="hotwords-delete")
+def hotwords_delete_cmd(
+    ids: list[str] = typer.Argument(..., help="hotword ids (plaud hotwords)"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Remove hotwords from Plaud's vocabulary."""
+    with PlaudClient(load_config()) as client:
+        client.delete_hotwords(ids)
+    if json_out:
+        _emit_json({"status": "ok", "count": len(ids)})
+        return
+    console.print(f"[green]removed[/green] {len(ids)}")
+
+
+@safe_command(name="hotwords-sync")
+def hotwords_sync_cmd(
+    apply: bool = typer.Option(False, "--apply", help="add them; without it, only show"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Send confirmed glossary spellings Plaud lacks to its vocabulary.
+
+    Without --apply this is the same preview as `hotwords-diff`. With it, the
+    missing spellings (and 오류 → 표기 correction pairs) are added; nothing is
+    removed from Plaud.
+    """
+    from core.glossary import glossary_path, read_glossary
+    from core.hotwords import diff, fetch_plaud_hotwords, parse_confirmed_entries
+
+    path = glossary_path()
+    if path is None or not path.exists():
+        result: dict = {
+            "status": "no_glossary",
+            "detail": "glossary note not found (설정 › 용어집)",
+        }
+    else:
+        entries = parse_confirmed_entries(read_glossary(path))
+        with PlaudClient(load_config()) as client:
+            report = diff(entries, fetch_plaud_hotwords(client))
+            to_add = [{"word": c.word, "replaced_word": c.replaced_word} for c in report.to_add]
+            added = 0
+            if apply and to_add:
+                added = int(client.add_hotwords(to_add)["requested"])
+        result = {
+            "status": "ok",
+            "applied": apply,
+            "added": added,
+            "entries": len(entries),
+            **report.as_dict(),
+        }
+    if json_out:
+        _emit_json(result)
+        return
+    if result["status"] != "ok":
+        console.print(f"[yellow]{result['status']}[/yellow] — {result['detail']}")
+        raise typer.Exit(1)
+    verb = "추가함" if apply else "추가할 것"
+    console.print(f"[bold]{verb} {len(result['to_add'])}개[/bold]")
+    for item in result["to_add"]:
+        pair = (
+            f"{item['replaced_word']} → {item['word']}" if item["replaced_word"] else item["word"]
+        )
+        console.print(f"  + {pair}")
+    if not apply and result["to_add"]:
+        console.print("[dim]--apply 로 Plaud에 보냅니다[/dim]")
 
 
 @safe_command(name="note-edit")

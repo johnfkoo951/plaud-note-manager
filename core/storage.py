@@ -471,6 +471,21 @@ class Storage:
                 (1 if starred else 0, file_id),
             )
 
+    def set_trash(self, file_id: str, trashed: bool, *, now: int) -> None:
+        """Mirror a trash/restore made on Plaud before the next sync sees it."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE files SET is_trash = ?, updated_at = ? WHERE id = ?",
+                (1 if trashed else 0, now, file_id),
+            )
+
+    def forget_file(self, file_id: str) -> None:
+        """A recording deleted for good on Plaud: drop its row (content and
+        local notes stay, keyed by id, in case they are wanted)."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM file_folders WHERE file_id = ?", (file_id,))
+            conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+
     # Cheap id-set accessors for derived progress (core/progress.py).
 
     def active_file_ids(self) -> set[str]:

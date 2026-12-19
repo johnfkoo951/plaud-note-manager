@@ -61,3 +61,20 @@ def test_one_character_spellings_are_skipped_not_proposed() -> None:
     report = diff([GlossaryEntry(term="산")], [])
     assert report.to_add == []
     assert report.skipped == ["산"]
+
+
+def test_candidates_are_term_error_pairs_and_longer_call_names() -> None:
+    from core.hotwords import hotword_candidates
+
+    entry = GlossaryEntry(
+        term="한서진", kind="인물", aliases=("서진", "진"), errors=("한서인", "한서진")
+    )
+    pairs = [(c.word, c.replaced_word) for c in hotword_candidates(entry)]
+    assert pairs == [("한서진", ""), ("한서진", "한서인"), ("서진", "")]
+
+
+def test_correction_pair_is_missing_even_when_the_plain_word_exists() -> None:
+    entry = GlossaryEntry(term="김도윤", errors=("김도연",))
+    report = diff([entry], [{"word": "김도윤", "replaced_word": ""}])
+    assert [(c.word, c.replaced_word) for c in report.to_add] == [("김도윤", "김도연")]
+    assert [c.word for c in report.matched] == ["김도윤"]

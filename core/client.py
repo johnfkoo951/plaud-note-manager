@@ -146,8 +146,9 @@ class PlaudClient(PlaudV4Mixin):
     # ---------- core requests ----------
 
     # Workspace-scoped 4.0 routes. Plaud Web 4.0 names the workspace on every
-    # such request (X-Scope-*) and sends the IANA zone under a new header.
-    _V4_SCOPED_PREFIXES = ("/file-app/v4", "/search-app/v4")
+    # such request (X-Scope-*) and sends the IANA zone under a new header. The
+    # voiceprint roster (/speaker/list, /speaker/sync) is a workspace call too.
+    _V4_SCOPED_PREFIXES = ("/file-app/v4", "/search-app/v4", "/speaker/")
 
     def _scope_headers(self, path: str) -> dict[str, str]:
         if not path.startswith(self._V4_SCOPED_PREFIXES):
@@ -709,6 +710,69 @@ class PlaudClient(PlaudV4Mixin):
             ),
             lambda: self._v4_update_summary(file_id, note_content),
         )
+
+    # ---------- Plaud 4.0 only ----------
+
+    def _v4_only(self, feature: str) -> Any:
+        def unsupported(*_args: Any, **_kwargs: Any) -> Any:
+            raise PlaudAPIError(f"{feature} needs a Plaud 4.0 account")
+
+        return unsupported
+
+    def rename_speakers(
+        self,
+        file_id: str,
+        mapping: dict[str, str],
+        *,
+        segment_start: int | None = None,
+        summary: bool = True,
+    ) -> dict[str, Any]:
+        """Rename speakers like Plaud Web: transcript, polished copy, summary
+        text, and the workspace's name list. Pre-4.0 accounts rename the
+        transcript only."""
+        return self._dispatch(
+            lambda fid, m, **_k: {
+                "transcript": self._v3_rename_transcript_speakers(fid, m),
+                "polished": 0,
+                "summary": False,
+                "names": [],
+            },
+            self._v4_rename_speakers,
+            file_id,
+            mapping,
+            segment_start=segment_start,
+            summary=summary,
+        )
+
+    def speaker_names(self) -> list[dict[str, Any]]:
+        """Names Plaud suggests in its speaker box, newest first."""
+        return self._dispatch(self._v4_only("Speaker name suggestions"), self._v4_speaker_names)
+
+    def delete_speaker_name(self, name: str) -> None:
+        self._dispatch(self._v4_only("Speaker names"), self._v4_delete_speaker_name, name)
+
+    def trash_file(self, file_id: str) -> None:
+        self._dispatch(self._v4_only("Moving to trash"), self._v4_trash_file, file_id)
+
+    def restore_file(self, file_id: str) -> None:
+        self._dispatch(self._v4_only("Restoring from trash"), self._v4_restore_file, file_id)
+
+    def purge_file(self, file_id: str) -> None:
+        """Delete a recording from Plaud's trash for good."""
+        self._dispatch(self._v4_only("Deleting for good"), self._v4_purge_file, file_id)
+
+    def hotwords(self) -> list[dict[str, Any]]:
+        return self._dispatch(self._v4_only("Hotwords"), self._v4_hotwords)
+
+    def add_hotwords(self, items: list[dict[str, str]]) -> dict[str, Any]:
+        return self._dispatch(self._v4_only("Hotwords"), self._v4_add_hotwords, items)
+
+    def delete_hotwords(self, ids: list[str]) -> None:
+        self._dispatch(self._v4_only("Hotwords"), self._v4_delete_hotwords, ids)
+
+    def ack_read(self, file_ids: list[str]) -> None:
+        """Clear Plaud's unread marks for recordings opened here."""
+        self._dispatch(self._v4_only("Read marks"), self._v4_ack_read, file_ids)
 
     def download(self, file_id: str, output_dir: Path, *, force: bool = False) -> Path:
         if self.api_version == API_V4:

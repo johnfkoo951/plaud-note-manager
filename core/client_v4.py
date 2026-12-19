@@ -62,6 +62,16 @@ PAGE_SIZE = 200
 MP3_POLL_SECONDS = (1.0, 2.0, 3.0, 4.0, 5.0, 5.0)
 
 
+def hotword_language(word: str) -> str:
+    """Plaud wants a language on every hotword. Hangul anywhere → "ko",
+    kana → "ja", otherwise "en" (the web's own fallback)."""
+    if any("\uac00" <= ch <= "\ud7a3" or "\u1100" <= ch <= "\u11ff" for ch in word):
+        return "ko"
+    if any("\u3040" <= ch <= "\u30ff" for ch in word):
+        return "ja"
+    return "en"
+
+
 def _api_error(message: str, status: object = None):
     from .client import PlaudAPIError
 
@@ -529,42 +539,243 @@ class PlaudV4Mixin:
         return raw if isinstance(raw, list) else []
 
     def _v4_update_transcript(
-        self, file_id: str, segments: list[dict[str, Any]], *, object_type: str = "TRANSCRIPT"
+        self,
+        file_id: str,
+        segments: list[dict[str, Any]],
+        *,
+        object_type: str = "TRANSCRIPT",
+        replaced_speaker: bool = False,
     ) -> None:
-        # The server refuses has_replaced_speaker on anything but TRANSCRIPT
-        # (-1800314, seen live 2026-12-12); the polished copy is saved plain.
+        # Plaud Web sends has_replaced_speaker only from voiceprint labeling,
+        # and the server refuses it on anything but TRANSCRIPT (-1800314).
         self._v4_update_object(
             file_id,
             object_type,
             json.dumps(segments, ensure_ascii=False),
-            replaced_speaker=object_type == "TRANSCRIPT",
+            replaced_speaker=replaced_speaker and object_type == "TRANSCRIPT",
         )
 
     def _v4_rename_transcript_speakers(self, file_id: str, mapping: dict[str, str]) -> int:
-        """Rename speakers in the transcript and, when present, the polished copy
-        the 4.0 web shows by default. Returns segments changed in the transcript."""
+        return int(self._v4_rename_speakers(file_id, mapping)["transcript"])
+
+    def _v4_rename_speakers(
+        self,
+        file_id: str,
+        mapping: dict[str, str],
+        *,
+        segment_start: int | None = None,
+        summary: bool = True,
+        report_names: bool = True,
+    ) -> dict[str, Any]:
+        """Rename speakers the way Plaud Web 4.0 does (see core.speaker_rename).
+
+        All segments of each old name — or, with `segment_start`, the one
+        segment starting there — in the transcript and the polished copy; the
+        summary text too unless `summary` is off or only one segment changed;
+        then the new names join the workspace's name list. Saved like the web:
+        without has_replaced_speaker, which the web sets only for voiceprint
+        labeling.
+        """
+        from .speaker_rename import (
+            clean_mapping,
+            rename_all,
+            rename_at,
+            replace_names_in_markdown,
+            saved_names,
+        )
+
+        pairs = clean_mapping(mapping)
+        if not pairs:
+            return {"transcript": 0, "polished": 0, "summary": False, "names": []}
+        if segment_start is not None and len(pairs) != 1:
+            raise ValueError("one OLD=NEW pair renames a single segment")
         detail = self._v4_detail(file_id)
-        changed_main = 0
-        for object_type in ("TRANSCRIPT", "POLISHED_TRANSCRIPT"):
-            if self._v4_object(detail, object_type) is None:
-                if object_type == "TRANSCRIPT":
-                    raise _api_error(f"no server transcript for {file_id}")
+        if self._v4_object(detail, "TRANSCRIPT") is None:
+            raise _api_error(f"no server transcript for {file_id}")
+
+        def transform(segments: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+            if segment_start is None:
+                return rename_all(segments, pairs)
+            [(old, new)] = pairs.items()
+            return rename_at(segments, segment_start, old, new)
+
+        result: dict[str, Any] = {"transcript": 0, "polished": 0, "summary": False, "names": []}
+        before = self._v4_raw_transcript(file_id, "TRANSCRIPT")
+        after, changed = transform(before)
+        if changed:
+            self._v4_update_transcript(file_id, after, replaced_speaker=False)
+        result["transcript"] = changed
+        if self._v4_object(detail, "POLISHED_TRANSCRIPT") is not None:
+            polished, polished_changed = transform(
+                self._v4_raw_transcript(file_id, "POLISHED_TRANSCRIPT")
+            )
+            if polished_changed:
+                self._v4_update_transcript(
+                    file_id, polished, object_type="POLISHED_TRANSCRIPT", replaced_speaker=False
+                )
+            result["polished"] = polished_changed
+        summary_obj = self._v4_object(detail, "SUMMARY")
+        if summary and segment_start is None and changed and summary_obj is not None:
+            markdown = self._v4_content_text(str(summary_obj["content_id"]))
+            rewritten = replace_names_in_markdown(markdown, pairs)
+            if rewritten != markdown:
+                self._v4_update_summary(file_id, rewritten)
+                result["summary"] = True
+        from .relabel import is_placeholder
+
+        # Placeholders ("화자1", "Speaker 2") are not names worth suggesting.
+        names = [n for n in saved_names(before, after, pairs) if not is_placeholder(n)]
+        if report_names and names:
+            try:
+                self._v4_report_speaker_names(names)
+                result["names"] = names
+            except Exception as exc:  # suggestions are a convenience, not the rename
+                logger.warning("could not report speaker names: %s", exc)
+        return result
+
+    # ---------- speaker name list (suggestions in Plaud's name box) ----------
+
+    def _v4_speaker_names(self) -> list[dict[str, Any]]:
+        data = self._get_json(f"{V4}/speaker/names", limit=500).get("data") or {}
+        return [item for item in data.get("names") or [] if isinstance(item, dict)]
+
+    def _v4_report_speaker_names(self, names: list[str]) -> None:
+        now = int(time.time() * 1000)
+        items = [{"name": name, "labeled_at": now} for name in names if name.strip()]
+        for start in range(0, len(items), 50):
+            self._post_json(f"{V4}/speaker/names", {"names": items[start : start + 50]})
+
+    def _v4_delete_speaker_name(self, name: str) -> None:
+        resp = self._request("DELETE", f"{V4}/speaker/names", params={"name": name})
+        if resp.content:
+            data = resp.json()
+            if data.get("status") not in (0, "0", None):
+                raise _api_error(
+                    f"could not delete speaker name: {data.get('msg')}", data.get("status")
+                )
+
+    # ---------- trash ----------
+
+    def _v4_trash_node_of(self, file_id: str) -> dict[str, Any] | None:
+        """The node standing for this recording in the trash listing."""
+        wanted = local_file_id(v4_file_id(file_id))
+        for node in self._v4_pages(f"{V4}/folders/content", scope="trash"):
+            node_id = str(node.get("node_id") or "")
+            local = local_id_from_node(node_id) or (
+                local_file_id(str(node["file_id"])) if node.get("file_id") else None
+            )
+            if not local and node.get("type") == 1 and node.get("child_count") == 1:
+                children = self._v4_pages(f"{V4}/folders/children", node_id=node_id)
+                rec = next((c for c in children if c.get("file_id")), None)
+                local = local_file_id(str(rec["file_id"])) if rec else None
+            if local == wanted:
+                return node
+        return None
+
+    def _v4_forget_listings(self) -> None:
+        self._v4_recordings = None
+        self._v4_trash = None
+        self._v4_children.clear()
+        self._v4_root = None
+
+    def _v4_trash_file(self, file_id: str) -> None:
+        """Move a recording to Plaud's trash (its wrapper goes along, as on the web)."""
+        node, _wrapper = self._v4_recording_nodes(file_id)
+        node_id = str(node["node_id"])
+        self._v4_with_version(
+            lambda v: self._delete_json(
+                f"{V4}/nodes/trash",
+                {
+                    "items": [{"node_id": node_id, "origin_version": v}],
+                    "enable_move_parent_to_trash": True,
+                },
+            ),
+            int(node.get("version_ms") or 0),
+            lambda: self._v4_node_version(node_id),
+        )
+        self._v4_forget_listings()
+
+    def _v4_trash_item_write(self, file_id: str, path: str, method: str) -> dict[str, Any]:
+        node = self._v4_trash_node_of(file_id)
+        if node is None:
+            raise _api_error(f"{file_id} is not in Plaud's trash")
+        node_id = str(node["node_id"])
+
+        def write(version: int) -> dict[str, Any]:
+            payload = {"items": [{"node_id": node_id, "origin_version": version}]}
+            if method == "POST":
+                return self._post_json(path, payload)
+            return self._delete_json(path, payload)
+
+        data = self._v4_with_version(
+            write,
+            int(node.get("version_ms") or 0),
+            lambda: self._v4_node_version(node_id),
+        )
+        failed = (data.get("data") or {}).get("failed") if isinstance(data, dict) else None
+        if failed:
+            raise _api_error(f"Plaud refused {path.rsplit('/', 1)[-1]} for {file_id}: {failed}")
+        self._v4_forget_listings()
+        return data
+
+    def _v4_restore_file(self, file_id: str) -> None:
+        self._v4_trash_item_write(file_id, f"{V4}/nodes/restore", "POST")
+
+    def _v4_purge_file(self, file_id: str) -> None:
+        self._v4_trash_item_write(file_id, f"{V4}/nodes/delete", "DELETE")
+
+    # ---------- hotwords (Plaud's transcription vocabulary) ----------
+
+    def _v4_hotwords(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            data = self._get_json(f"{V4}/hotwords/list", page=page, page_size=500).get("data")
+            batch = [i for i in (data or {}).get("items") or [] if isinstance(i, dict)]
+            items.extend(batch)
+            total = int((data or {}).get("total") or 0)
+            if not batch or len(items) >= total or page >= 10:
+                return items
+            page += 1
+
+    def _v4_add_hotwords(self, items: list[dict[str, str]]) -> dict[str, Any]:
+        """Add hotwords as Plaud Web does: `language` is required (the web
+        refuses an empty one), `replaced_word` only when there is a misheard
+        spelling — an empty one is "invalid hotword param" (-1800602)."""
+        clean = []
+        for item in items:
+            word = (item.get("word") or "").strip()
+            if not word:
                 continue
-            segments = self._v4_raw_transcript(file_id, object_type)
-            changed = 0
-            for seg in segments:
-                old = seg.get("speaker")
-                new = mapping.get(old) if isinstance(old, str) else None
-                if not new or new == old:
-                    continue
-                seg.setdefault("original_speaker", old)
-                seg["speaker"] = new
-                changed += 1
-            if changed:
-                self._v4_update_transcript(file_id, segments, object_type=object_type)
-            if object_type == "TRANSCRIPT":
-                changed_main = changed
-        return changed_main
+            entry: dict[str, str] = {
+                "word": word,
+                "language": (item.get("language") or "").strip() or hotword_language(word),
+            }
+            misheard = (item.get("replaced_word") or "").strip()
+            if misheard:
+                entry["replaced_word"] = misheard
+            if item.get("reading"):
+                entry["reading"] = str(item["reading"]).strip()
+            clean.append(entry)
+        added: list[Any] = []
+        for start in range(0, len(clean), 100):
+            data = self._post_json(f"{V4}/hotwords/add", {"items": clean[start : start + 100]})
+            payload = data.get("data")
+            if isinstance(payload, dict):
+                added.extend(payload.get("items") or [])
+        duplicated = sum(1 for i in added if isinstance(i, dict) and i.get("duplicated"))
+        return {"requested": len(clean), "duplicated": duplicated, "items": added}
+
+    def _v4_delete_hotwords(self, ids: list[str]) -> None:
+        for start in range(0, len(ids), 100):
+            self._post_json(f"{V4}/hotwords/delete", {"ids": ids[start : start + 100]})
+
+    # ---------- read state ----------
+
+    def _v4_ack_read(self, file_ids: list[str]) -> None:
+        ids = [v4_file_id(fid) for fid in file_ids if fid]
+        for start in range(0, len(ids), 100):
+            self._post_json(f"{V4}/unread/files/ack", {"file_ids": ids[start : start + 100]})
 
     def _v4_update_summary(self, file_id: str, markdown: str) -> dict[str, Any]:
         self._v4_update_object(file_id, "SUMMARY", markdown)
