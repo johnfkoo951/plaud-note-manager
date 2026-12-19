@@ -309,11 +309,19 @@ class PlaudV4Mixin:
                 return str(node["node_id"])
         raise _api_error(f"Plaud 4.0 system folder {system_type} not found")
 
-    def _v4_folder_version(self, node_id: str, *, refresh: bool = False) -> int:
-        for node in self._v4_root_nodes(refresh=refresh):
-            if node.get("node_id") == node_id:
-                return int(node.get("version_ms") or 0)
-        raise _api_error(f"Plaud folder {node_id} not found", -1800311)
+    def _v4_node(self, node_id: str) -> dict[str, Any]:
+        """One node, read fresh.
+
+        Listings (folders/children, recordings/all) trail writes by up to about
+        a minute, so a version taken from them can be stale; this cannot.
+        """
+        item = (self._get_json(f"{V4}/nodes/{node_id}/item").get("data") or {}).get("item")
+        if not isinstance(item, dict):
+            raise _api_error(f"Plaud node {node_id} not found", -1800311)
+        return item
+
+    def _v4_node_version(self, node_id: str) -> int:
+        return int(self._v4_node(node_id).get("version_ms") or 0)
 
     def _v4_list_folders(self) -> list[Folder]:
         return [
@@ -370,9 +378,7 @@ class PlaudV4Mixin:
         icon: str | None = None,
     ) -> None:
         node_id = v4_folder_id(folder_id)
-        current = next((n for n in self._v4_root_nodes() if n.get("node_id") == node_id), None)
-        if current is None:
-            raise _api_error(f"Plaud folder {folder_id} not found", -1800311)
+        current = self._v4_node(node_id)
         payload = {
             "name": name or current.get("name"),
             "icon": icon if icon is not None else current.get("icon"),
@@ -383,7 +389,7 @@ class PlaudV4Mixin:
                 f"{V4}/nodes/rename/{node_id}", {**payload, "origin_version": v}
             ),
             int(current.get("version_ms") or 0),
-            lambda: self._v4_folder_version(node_id, refresh=True),
+            lambda: self._v4_node_version(node_id),
         )
         self._v4_root = None
 
@@ -416,16 +422,23 @@ class PlaudV4Mixin:
         node_id = v4_folder_id(folder_id)
         unfiled = self._v4_system_folder(SYSTEM_FOLDER_RECORDINGS)
         for child in self._v4_children_of(node_id, refresh=True):
-            self._v4_move(str(child["node_id"]), int(child.get("version_ms") or 0), unfiled)
+            child_id = str(child["node_id"])
+            fresh = self._v4_node(child_id)  # the listing may already be out of date
+            if fresh.get("parent_id") != node_id:
+                continue
+            self._v4_with_version(
+                lambda v, cid=child_id: self._v4_move(cid, v, unfiled) or {},
+                int(fresh.get("version_ms") or 0),
+                lambda cid=child_id: self._v4_node_version(cid),
+            )
         self._v4_children.pop(node_id, None)
         self._v4_children.pop(unfiled, None)
-        version = self._v4_folder_version(node_id, refresh=True)
         self._v4_with_version(
             lambda v: self._delete_json(
                 f"{V4}/nodes/trash", {"items": [{"node_id": node_id, "origin_version": v}]}
             ),
-            version,
-            lambda: self._v4_folder_version(node_id, refresh=True),
+            self._v4_node_version(node_id),
+            lambda: self._v4_node_version(node_id),
         )
         self._v4_root = None
 
@@ -439,14 +452,6 @@ class PlaudV4Mixin:
             raise _api_error(f"Plaud 4.0 recording {file_id} has no wrapper folder")
         return node, str(wrapper)
 
-    def _v4_wrapper_version(self, wrapper: str, parent: str, *, refresh: bool = False) -> int:
-        for child in self._v4_children_of(parent, refresh=refresh):
-            if child.get("node_id") == wrapper:
-                return int(child.get("version_ms") or 0)
-        if not refresh:
-            return self._v4_wrapper_version(wrapper, parent, refresh=True)
-        raise _api_error(f"Plaud wrapper {wrapper} not found in {parent}", -1800311)
-
     def _v4_set_file_folders(self, file_id: str, folder_ids: list[str]) -> None:
         node, wrapper = self._v4_recording_nodes(file_id)
         current = (node.get("display_folder") or {}).get("folder_id")
@@ -458,27 +463,36 @@ class PlaudV4Mixin:
         if current == target:
             return
         parent = str(current or ROOT_NODE_ID)
-        version = self._v4_wrapper_version(wrapper, parent)
         self._v4_with_version(
             lambda v: self._v4_move(wrapper, v, target) or {},
-            version,
-            lambda: self._v4_wrapper_version(wrapper, parent, refresh=True),
+            self._v4_node_version(wrapper),
+            lambda: self._v4_node_version(wrapper),
         )
         self._v4_recordings = None
         self._v4_children.pop(parent, None)
         self._v4_children.pop(target, None)
 
-    def _v4_rename_file(self, file_id: str, name: str) -> None:
-        node, _wrapper = self._v4_recording_nodes(file_id)
-        node_id = str(node["node_id"])
+    def _v4_rename_node(self, node_id: str, name: str, version: int) -> None:
         self._v4_with_version(
             lambda v: self._patch_json(
                 f"{V4}/nodes/rename/{node_id}", {"name": name, "origin_version": v}
             ),
-            int(node.get("version_ms") or 0),
-            lambda: int(self._v4_recording_nodes(file_id)[0].get("version_ms") or 0),
+            version,
+            lambda: self._v4_node_version(node_id),
         )
+
+    def _v4_rename_file(self, file_id: str, name: str) -> None:
+        """Rename the recording and, when it still carries the same title, its
+        wrapper — the server syncs neither way (checked live 2026-12-12) and
+        the web's folder views show the wrapper's name."""
+        node, wrapper = self._v4_recording_nodes(file_id)
+        old_name = node.get("name")
+        self._v4_rename_node(str(node["node_id"]), name, int(node.get("version_ms") or 0))
+        shell = self._v4_node(wrapper)
+        if shell.get("name") == old_name and old_name != name:
+            self._v4_rename_node(wrapper, name, int(shell.get("version_ms") or 0))
         self._v4_recordings = None
+        self._v4_children.clear()
 
     # ---------- content writes ----------
 
@@ -517,8 +531,13 @@ class PlaudV4Mixin:
     def _v4_update_transcript(
         self, file_id: str, segments: list[dict[str, Any]], *, object_type: str = "TRANSCRIPT"
     ) -> None:
+        # The server refuses has_replaced_speaker on anything but TRANSCRIPT
+        # (-1800314, seen live 2026-12-12); the polished copy is saved plain.
         self._v4_update_object(
-            file_id, object_type, json.dumps(segments, ensure_ascii=False), replaced_speaker=True
+            file_id,
+            object_type,
+            json.dumps(segments, ensure_ascii=False),
+            replaced_speaker=object_type == "TRANSCRIPT",
         )
 
     def _v4_rename_transcript_speakers(self, file_id: str, mapping: dict[str, str]) -> int:

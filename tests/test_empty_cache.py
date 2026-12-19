@@ -3,7 +3,12 @@
 from pathlib import Path
 
 from core.models import FileContent, PlaudFile, SummaryBlock, TranscriptSegment
-from core.storage import CONTENT_EMPTY_RETRY_SECONDS, CONTENT_FAILURE_RETRY_SECONDS, Storage
+from core.storage import (
+    CONTENT_EMPTY_RETRY_SECONDS,
+    CONTENT_FAILURE_RETRY_SECONDS,
+    SCHEMA_VERSION,
+    Storage,
+)
 
 
 def _content(file_id: str, *, transcript=False, summary=False, folders=None) -> FileContent:
@@ -124,7 +129,7 @@ def test_v3_migration_adds_attempt_table_and_preserves_source_and_folder_links(t
     reopened = Storage(path)
     assert dict(reopened.get_content_row("a")) == before
     with reopened._connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert conn.execute("SELECT count(*) FROM content_fetch_attempts").fetchone()[0] == 0
         assert tuple(conn.execute("SELECT file_id, folder_id FROM file_folders").fetchone()) == (
             "a",

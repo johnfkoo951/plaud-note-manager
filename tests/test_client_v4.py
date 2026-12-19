@@ -285,12 +285,37 @@ def test_list_folders_maps_ids_back_to_legacy() -> None:
     assert [(f.id, f.name, f.color) for f in folders] == [(FOLDER, "Team", "folder-color-purple")]
 
 
-def test_set_file_folders_moves_the_wrapper_with_its_version() -> None:
+WRAPPER_ITEM = {
+    "node_id": f"on_w_{LEGACY}",
+    "parent_id": f"on_fd_{FOLDER}",
+    "name": "12-01 주간 회의",
+    "version_ms": 56,
+}
+FOLDER_ITEM = {
+    "node_id": f"on_fd_{FOLDER}",
+    "parent_id": "root",
+    "name": "Team",
+    "icon": "e600",
+    "color": "folder-color-purple",
+    "version_ms": 77,
+}
+
+
+def item_routes(*items: dict[str, Any]) -> dict[str, Handler]:
+    """Fresh single-node reads (the listings lag; versions come from here)."""
+    return {
+        f"GET /file-app/v4/nodes/{it['node_id']}/item": (lambda r, it=it: ok({"item": it}))
+        for it in items
+    }
+
+
+def test_set_file_folders_moves_the_wrapper_with_its_fresh_version() -> None:
     moves: list[dict[str, Any]] = []
     client, _ = make_client(
         {
             f"GET /file-app/v4/files/detail/of_{LEGACY}": lambda r: detail_for(LEGACY, folder=RECORDINGS),
             "GET /file-app/v4/folders/children": children,
+            **item_routes(WRAPPER_ITEM),
             "POST /file-app/v4/nodes/move": lambda r: moves.append(json.loads(r.content)) or ok({"items": [], "failed": []}),
         },
         api_version="v4",
@@ -301,7 +326,8 @@ def test_set_file_folders_moves_the_wrapper_with_its_version() -> None:
     assert moves == [
         {
             "target_node_id": f"on_fd_{FOLDER}",
-            "items": [{"node_id": f"on_w_{LEGACY}", "origin_version": 55}],
+            # 56 from nodes/{id}/item, not the lagging listing's 55
+            "items": [{"node_id": f"on_w_{LEGACY}", "origin_version": 56}],
             "enable_move_parent_to_trash": True,
         }
     ]
@@ -313,13 +339,14 @@ def test_unfiling_targets_the_recordings_system_folder_and_retries_conflict() ->
     def move(request: httpx.Request) -> dict[str, Any]:
         moves.append(json.loads(request.content))
         if len(moves) == 1:
-            return {"status": -1800313, "msg": "version conflict"}
+            return ok({"failed": [{"error_code": -1800313, "error_message": "node version conflict"}]})
         return ok({"items": [], "failed": []})
 
     client, _ = make_client(
         {
             f"GET /file-app/v4/files/detail/of_{LEGACY}": detail_route,
             "GET /file-app/v4/folders/children": children,
+            **item_routes(WRAPPER_ITEM),
             "POST /file-app/v4/nodes/move": move,
         },
         api_version="v4",
@@ -343,6 +370,7 @@ def test_move_failure_is_reported() -> None:
         {
             f"GET /file-app/v4/files/detail/of_{LEGACY}": lambda r: detail_for(LEGACY, folder=RECORDINGS),
             "GET /file-app/v4/folders/children": children,
+            **item_routes(WRAPPER_ITEM),
             "POST /file-app/v4/nodes/move": lambda r: ok(
                 {"failed": [{"error_code": -1800308, "error_message": "cyclic move"}]}
             ),
@@ -358,6 +386,7 @@ def test_delete_folder_keeps_recordings_by_unfiling_them_first() -> None:
     client, _ = make_client(
         {
             "GET /file-app/v4/folders/children": children,
+            **item_routes(WRAPPER_ITEM, FOLDER_ITEM),
             "POST /file-app/v4/nodes/move": lambda r: log.append(("move", json.loads(r.content))) or ok({"failed": []}),
             "DELETE /file-app/v4/nodes/trash": lambda r: log.append(("trash", json.loads(r.content))) or ok({}),
         },
@@ -368,14 +397,31 @@ def test_delete_folder_keeps_recordings_by_unfiling_them_first() -> None:
 
     assert [kind for kind, _ in log] == ["move", "trash"]
     assert log[0][1]["target_node_id"] == UNFILED
+    assert log[0][1]["items"] == [{"node_id": f"on_w_{LEGACY}", "origin_version": 56}]
     assert log[1][1] == {"items": [{"node_id": f"on_fd_{FOLDER}", "origin_version": 77}]}
+
+
+def test_delete_folder_skips_children_the_listing_still_shows_after_they_left() -> None:
+    log: list[str] = []
+    moved_away = {**WRAPPER_ITEM, "parent_id": UNFILED}
+    client, _ = make_client(
+        {
+            "GET /file-app/v4/folders/children": children,
+            **item_routes(moved_away, FOLDER_ITEM),
+            "POST /file-app/v4/nodes/move": lambda r: log.append("move") or ok({"failed": []}),
+            "DELETE /file-app/v4/nodes/trash": lambda r: log.append("trash") or ok({}),
+        },
+        api_version="v4",
+    )
+    client.delete_folder(FOLDER)
+    assert log == ["trash"]
 
 
 def test_rename_folder_keeps_unchanged_icon_and_color() -> None:
     sent: list[dict[str, Any]] = []
     client, _ = make_client(
         {
-            "GET /file-app/v4/folders/children": children,
+            **item_routes(FOLDER_ITEM),
             f"PATCH /file-app/v4/nodes/rename/on_fd_{FOLDER}": lambda r: sent.append(json.loads(r.content)) or ok({}),
         },
         api_version="v4",
@@ -384,17 +430,41 @@ def test_rename_folder_keeps_unchanged_icon_and_color() -> None:
     assert sent == [{"name": "Team Sync", "icon": "e600", "color": "folder-color-purple", "origin_version": 77}]
 
 
-def test_rename_file_renames_the_recording_node() -> None:
-    sent: list[dict[str, Any]] = []
+def test_rename_file_renames_the_recording_and_its_matching_wrapper() -> None:
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def rename(request: httpx.Request) -> dict[str, Any]:
+        sent.append((request.url.path.rsplit("/", 1)[-1][:5], json.loads(request.content)))
+        return ok({})
+
     client, _ = make_client(
         {
             f"GET /file-app/v4/files/detail/of_{LEGACY}": detail_route,
-            f"PATCH /file-app/v4/nodes/rename/on_f_{LEGACY}": lambda r: sent.append(json.loads(r.content)) or ok({}),
+            **item_routes(WRAPPER_ITEM),
+            f"PATCH /file-app/v4/nodes/rename/on_f_{LEGACY}": rename,
+            f"PATCH /file-app/v4/nodes/rename/on_w_{LEGACY}": rename,
         },
         api_version="v4",
     )
     client.rename_file(LEGACY, "새 제목")
-    assert sent == [{"name": "새 제목", "origin_version": 1781400000000}]
+    assert sent == [
+        ("on_f_", {"name": "새 제목", "origin_version": 1781400000000}),
+        ("on_w_", {"name": "새 제목", "origin_version": 56}),
+    ]
+
+
+def test_rename_file_leaves_a_differently_named_wrapper_alone() -> None:
+    sent: list[str] = []
+    client, _ = make_client(
+        {
+            f"GET /file-app/v4/files/detail/of_{LEGACY}": detail_route,
+            **item_routes({**WRAPPER_ITEM, "name": "사용자가 붙인 묶음 이름"}),
+            f"PATCH /file-app/v4/nodes/rename/on_f_{LEGACY}": lambda r: sent.append("file") or ok({}),
+        },
+        api_version="v4",
+    )
+    client.rename_file(LEGACY, "새 제목")
+    assert sent == ["file"]
 
 
 # ---------- content writes ----------
@@ -415,7 +485,8 @@ def test_speaker_rename_updates_transcript_and_polished_copy() -> None:
 
     assert changed == 1
     assert [p["object_id"] for p in patches] == ["o_t", "o_p"]
-    assert all(p["has_replaced_speaker"] is True for p in patches)
+    assert patches[0]["has_replaced_speaker"] is True
+    assert "has_replaced_speaker" not in patches[1]  # server: TRANSCRIPT only (-1800314)
     assert [p["origin_version"] for p in patches] == [10, 11]
     segments = json.loads(patches[0]["content"])
     assert segments[0]["speaker"] == "진행자"
@@ -534,6 +605,8 @@ def test_sync_refreshes_folder_membership_and_keeps_size(tmp_path) -> None:
     storage.set_file_folders("a", ["old"])
     storage.upsert_files([PlaudFile(id="b", filename="B")], now=1)
     storage.set_file_folders("b", ["keep"])
+    with storage._connect() as conn:  # both local edits are older than the hold window
+        conn.execute("UPDATE files SET folder_set_at = 0")
 
     storage.upsert_files(
         [PlaudFile(id="a", filename="A2", folder_id=FOLDER), PlaudFile(id="b", filename="B", folder_id=None)],
@@ -548,3 +621,23 @@ def test_sync_refreshes_folder_membership_and_keeps_size(tmp_path) -> None:
     storage.upsert_files([PlaudFile(id="a", filename="A2", folder_id="")], now=3)
     with storage._connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM file_folders WHERE file_id='a'").fetchone()[0] == 0
+
+
+def test_sync_does_not_undo_a_fresh_local_move(tmp_path) -> None:
+    """The 4.0 listing trails a move; a local change outranks it for a while."""
+    from core.models import PlaudFile
+    from core.storage import Storage
+
+    storage = Storage(tmp_path / "plaud.db")
+    storage.upsert_files([PlaudFile(id="a", filename="A")], now=1)
+    storage.set_file_folders("a", ["new"])  # the app just moved it
+
+    storage.upsert_files([PlaudFile(id="a", filename="A", folder_id="old")], now=2)  # stale listing
+    with storage._connect() as conn:
+        assert conn.execute("SELECT folder_id FROM file_folders WHERE file_id='a'").fetchone()[0] == "new"
+        conn.execute("UPDATE files SET folder_set_at = 0 WHERE id = 'a'")  # hold window over
+
+    storage.upsert_files([PlaudFile(id="a", filename="A", folder_id="old")], now=3)
+    with storage._connect() as conn:
+        assert conn.execute("SELECT folder_id FROM file_folders WHERE file_id='a'").fetchone()[0] == "old"
+        assert conn.execute("SELECT folder_set_at FROM files WHERE id='a'").fetchone()[0] is None

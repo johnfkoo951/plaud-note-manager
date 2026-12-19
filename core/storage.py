@@ -16,7 +16,10 @@ from .tags import normalize_tags
 DEFAULT_DB = PROJECT_ROOT / "data" / "plaud.db"
 
 # Bump when SCHEMA_TABLES/_migrate change; gates the migration fast-path.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+# Plaud 4.0's recording list trails a move by up to about a minute. A folder
+# change made locally (app, CLI, undo) outranks the listing for this long.
+LISTING_FOLDER_HOLD_SECONDS = 600
 CONTENT_EMPTY_RETRY_SECONDS = 60 * 60
 CONTENT_FAILURE_RETRY_SECONDS = 5 * 60
 
@@ -315,6 +318,17 @@ class Storage:
                 conn.execute("ALTER TABLE note_metadata ADD COLUMN folder_id TEXT")
             if "folder_name" not in note_cols:
                 conn.execute("ALTER TABLE note_metadata ADD COLUMN folder_name TEXT")
+        if "folder_set_at" not in cols:
+            conn.execute("ALTER TABLE files ADD COLUMN folder_set_at INTEGER")
+        # Stamp every local folder change, whoever writes it (the Swift app
+        # writes file_folders directly). A metadata sync clears its own stamps.
+        for event, row in (("INSERT", "NEW"), ("DELETE", "OLD")):
+            conn.execute(
+                f"CREATE TRIGGER IF NOT EXISTS file_folders_stamp_{event.lower()} "
+                f"AFTER {event} ON file_folders BEGIN "
+                "UPDATE files SET folder_set_at = CAST(strftime('%s','now') AS INTEGER) "
+                f"WHERE id = {row}.file_id; END"
+            )
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
@@ -377,18 +391,50 @@ class Storage:
                     for file in files
                 ],
             )
-            # Plaud 4.0 lists every recording with its folder, so a metadata
-            # sync keeps folder membership current without a content fetch.
-            # folder_id None = the listing did not say (pre-4.0): leave as is.
-            placed = [f for f in files if f.folder_id is not None]
-            if placed:
-                conn.executemany(
-                    "DELETE FROM file_folders WHERE file_id = ?", [(f.id,) for f in placed]
-                )
-                conn.executemany(
-                    "INSERT INTO file_folders (file_id, folder_id) VALUES (?, ?)",
-                    [(f.id, f.folder_id) for f in placed if f.folder_id],
-                )
+            self._apply_listing_folders(conn, files)
+
+    def _apply_listing_folders(self, conn: sqlite3.Connection, files: list[PlaudFile]) -> None:
+        """Plaud 4.0 lists every recording with its folder, so a metadata sync
+        keeps folder membership current without a content fetch.
+
+        folder_id None = the listing did not say (pre-4.0): leave as is. The
+        listing lags a move, so a folder changed locally within
+        LISTING_FOLDER_HOLD_SECONDS is not overwritten by it.
+        """
+        placed = {f.id: f.folder_id or "" for f in files if f.folder_id is not None}
+        if not placed:
+            return
+        ids = list(placed)
+        current: dict[str, str] = {}
+        stamps: dict[str, int | None] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"SELECT file_id, folder_id FROM file_folders WHERE file_id IN ({marks})", chunk
+            ):
+                current[row[0]] = row[1]
+            for row in conn.execute(
+                f"SELECT id, folder_set_at FROM files WHERE id IN ({marks})", chunk
+            ):
+                stamps[row[0]] = row[1]
+        hold_until = int(time.time()) - LISTING_FOLDER_HOLD_SECONDS
+        changed = [
+            fid
+            for fid, folder in placed.items()
+            if current.get(fid, "") != folder and (stamps.get(fid) or 0) <= hold_until
+        ]
+        if not changed:
+            return
+        conn.executemany("DELETE FROM file_folders WHERE file_id = ?", [(fid,) for fid in changed])
+        conn.executemany(
+            "INSERT INTO file_folders (file_id, folder_id) VALUES (?, ?)",
+            [(fid, placed[fid]) for fid in changed if placed[fid]],
+        )
+        # These came from the server, not a local edit: drop the stamps.
+        conn.executemany(
+            "UPDATE files SET folder_set_at = NULL WHERE id = ?", [(fid,) for fid in changed]
+        )
 
     def mark_downloaded(self, file_id: str, local_path: Path, *, now: int) -> None:
         with self._connect() as conn:
