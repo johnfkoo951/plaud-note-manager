@@ -17,13 +17,14 @@ struct PlaudSilentRecoveryView: View {
             onStatus: { status in
                 store.authRecoveryStatus = status
                 if status == "Plaud account sign-in required." {
-                    store.requireInteractiveAuth(status)
+                    store.silentRecoveryNeedsLogin(status)
                 } else if status.hasPrefix("Plaud silent recovery failed:")
                     || status.hasPrefix("Plaud Web failed to load:") {
                     store.deferAuthRecovery(status)
                 }
             },
             recoveryMode: true,
+            refreshAccountFirst: store.authRecoveryRefreshAccountFirst,
             captureGeneration: store.authRecoveryRequestID
         )
         // Keep a real drawable surface so WebKit executes the SPA and its
@@ -51,6 +52,7 @@ struct PlaudSilentRecoveryView: View {
         Task {
             let ok = await store.refreshAuthFromWebLogin(capture)
             if ok {
+                store.silentRecoverySucceeded()
                 store.authRecoveryStatus = "Plaud authentication recovered automatically."
                 store.selfHealCredentialIssuedAt = nil
                 store.authRecoveryPhase = .idle

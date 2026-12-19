@@ -88,6 +88,15 @@ let plaudAuthCaptureScript = #"""
 /// `expectedWorkspaceId` / `expectedDomain` (callAsyncJavaScript arguments)
 /// come from the signed-in request native code just saw; empty means "read
 /// the page's session store" (silent recovery).
+///
+/// Plaud 4.0 keeps a workspace family only while its login's 24-hour account
+/// token is alive (observed 12-13 and 12-17: each family died about a day
+/// after that token was last renewed). `refreshAccountFirst` renews that token
+/// before minting, which is how the app keeps the CLI's family alive.
+///
+/// When the account token has already lapsed, the page renews it on its own
+/// as it boots. Renewing it from here at the same moment races the page, and
+/// the loser can look like an expired login, so the page gets the first turn.
 let plaudAccountSessionRecoveryScript = #"""
 (async () => {
   const bridge = window.webkit && window.webkit.messageHandlers
@@ -209,9 +218,22 @@ let plaudAccountSessionRecoveryScript = #"""
       return { response, body, url };
     };
 
+    // Plaud Web sends account requests to the region domain it stored for
+    // this login (e.g. api-apne1), not to the global host; the global host
+    // may answer with a -302 region switch instead of renewing.
+    let accountDomain = (() => {
+      try {
+        const stored = parseStored(localStorage.getItem("pld_plaud_user_api_domain"));
+        const raw = stored && typeof stored === "object" ? stored.domain : stored;
+        return normalizeDomain(raw || "https://api.plaud.ai");
+      } catch (_) {
+        return "https://api.plaud.ai";
+      }
+    })();
     const refreshAccount = async () => {
+      let regionHops = 0;
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const response = await fetch("https://api.plaud.ai/auth/refresh-user-token", {
+        const response = await fetch(`${accountDomain}/auth/refresh-user-token`, {
           method: "POST",
           headers: commonHeaders,
           credentials: "include", redirect: "error", signal: abortController.signal,
@@ -220,6 +242,14 @@ let plaudAccountSessionRecoveryScript = #"""
         const body = await readBody(response);
         if (businessOK(response, body)) return true;
         const code = Number(body.status ?? 0);
+        if (code === -302) {
+          const moved = body.data && ((body.data.domains && body.data.domains.api) || body.data.domain);
+          if (!moved || regionHops >= 1) throw new Error("account_refresh_unavailable");
+          regionHops += 1;
+          accountDomain = normalizeDomain(moved);
+          attempt -= 1;
+          continue;
+        }
         if (authRejected(response, body)) throw new Error("account_session_expired");
         if (response.status !== 409 && code !== -4302) throw new Error("account_refresh_unavailable");
         await sleep(1000);
@@ -227,27 +257,52 @@ let plaudAccountSessionRecoveryScript = #"""
       throw new Error("account_refresh_busy");
     };
 
-    let result = await requestWorkspacePair();
-    if (Number(result.body.status) === -302) {
-      const moved = result.body.data && result.body.data.domains
-        && result.body.data.domains.api;
-      if (moved) {
-        domain = normalizeDomain(moved);
-        result = await requestWorkspacePair();
+    // The page records its account token's end in `pld_session.meta` when it
+    // renews it (seconds since the epoch).
+    const pageAccountTokenEnd = () => {
+      const meta = parseStored(localStorage.getItem("pld_session.meta"));
+      const end = meta && typeof meta === "object" ? Number(meta.ut_expire_at) : NaN;
+      return Number.isFinite(end) ? end * 1000 : 0;
+    };
+    const waitForPageAccountRenewal = async (ms) => {
+      for (let polls = Math.ceil(ms / 500); polls > 0; polls -= 1) {
+        if (pageAccountTokenEnd() > Date.now() + 60000) return true;
+        await sleep(500);
       }
-    }
-    if (!businessOK(result.response, result.body)) {
-      if (!authRejected(result.response, result.body)) throw new Error("workspace_token_unavailable");
-      await refreshAccount();
-      result = await requestWorkspacePair();
-      if (Number(result.body.status) === -302) {
-        const moved = result.body.data && result.body.data.domains
-          && result.body.data.domains.api;
+      return pageAccountTokenEnd() > Date.now() + 60000;
+    };
+    const requestFollowingDomain = async () => {
+      let attempt = await requestWorkspacePair();
+      if (Number(attempt.body.status) === -302) {
+        const moved = attempt.body.data && attempt.body.data.domains
+          && attempt.body.data.domains.api;
         if (moved) {
           domain = normalizeDomain(moved);
-          result = await requestWorkspacePair();
+          attempt = await requestWorkspacePair();
         }
       }
+      return attempt;
+    };
+
+    const renewFirst = typeof refreshAccountFirst !== "undefined" && refreshAccountFirst === true;
+    if (renewFirst) await refreshAccount();
+    let result = await requestFollowingDomain();
+    if (!businessOK(result.response, result.body)) {
+      if (!authRejected(result.response, result.body)) throw new Error("workspace_token_unavailable");
+      if (await waitForPageAccountRenewal(8000)) {
+        result = await requestFollowingDomain();
+      }
+    }
+    if (!businessOK(result.response, result.body) && authRejected(result.response, result.body)) {
+      try {
+        await refreshAccount();
+      } catch (error) {
+        // A rejection here can mean the page renewed first and moved the
+        // renewal cookie on. Only a login that still fails after that is gone.
+        const code = error && error.message ? String(error.message) : "";
+        if (code !== "account_session_expired" || !(await waitForPageAccountRenewal(4000))) throw error;
+      }
+      result = await requestFollowingDomain();
     }
     if (!businessOK(result.response, result.body)) {
       throw new Error(authRejected(result.response, result.body)

@@ -37,7 +37,16 @@ extension FileStore {
             // The renewal family ends on a fixed date; mint the next one from
             // the app login while it still can, not after the cliff.
             proactiveMintHorizon = status.refreshExpiresAt
+            logAuthEvent("proactive_mint", detail: "renewal family nears its fixed end")
             beginSilentWebRecovery()
+            return
+        }
+        if await accountTokenRenewalDue(status) {
+            // Plaud 4.0 drops the CLI's family when the login's 24-hour
+            // account token lapses. Renew it first, then mint under it.
+            accountTokenRenewalAttemptedAt = Date()
+            logAuthEvent("account_keepalive", detail: "account token ends \(accountTokenEnd ?? 0)")
+            beginSilentWebRecovery(refreshAccountFirst: true)
             return
         }
         guard AuthRecoveryPolicy.shouldAttempt(status) else {
@@ -152,12 +161,16 @@ extension FileStore {
         return outcome
     }
 
-    func beginSilentWebRecovery(force: Bool = false) {
+    func beginSilentWebRecovery(force: Bool = false, refreshAccountFirst: Bool = false) {
         guard !interactiveLoginActive else { return }
         guard authRecoveryPhase != .verifying else { return }
         guard force || authRecoveryPhase == .idle else { return }
         if let issuedAt = auth?.issuedAt {
             selfHealCredentialIssuedAt = issuedAt
+        }
+        authRecoveryRefreshAccountFirst = refreshAccountFirst
+        if !refreshAccountFirst {
+            logAuthEvent("silent_recovery", detail: "state=\(auth?.state ?? "?") auto_refresh=\(auth?.autoRefresh ?? "?")")
         }
         authRecoveryRetryAfter = nil
         lastCommandError = nil
@@ -184,6 +197,56 @@ extension FileStore {
         _ = await runPlaudOutput(args: args, timeout: 20, showError: false)
     }
 
+    /// The login's account token is about to lapse while the CLI is healthy.
+    /// Reads the `pld_ut` cookie's expiry at most every ten minutes.
+    func accountTokenRenewalDue(_ status: AuthStatus) async -> Bool {
+        guard ProcessInfo.processInfo.environment["PLAUD_AUTO_REFRESH"] != "0",
+              status.configured, ["valid", "expiring"].contains(status.state),
+              status.autoRefreshReady,
+              ["valid", "expiring"].contains(status.accountSessionState ?? "")
+        else { return false }
+        if accountTokenCheckedAt.map({ Date().timeIntervalSince($0) > 600 }) ?? true {
+            let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+            accountTokenEnd = PlaudWebCapturePolicy.accountTokenExpiry(cookies)
+            accountTokenCheckedAt = Date()
+        }
+        return AuthRecoveryPolicy.shouldRenewAccountToken(
+            tokenEnd: accountTokenEnd,
+            sessionEnd: status.accountSessionExpiresAt,
+            lastAttempt: accountTokenRenewalAttemptedAt
+        )
+    }
+
+    /// A silent recovery asked for sign-in. While the 30-day login is still on
+    /// record that is more likely a race with the page than a lapsed login,
+    /// so retry twice before asking the person.
+    func silentRecoveryNeedsLogin(_ detail: String) {
+        logAuthEvent("silent_recovery_needs_login", detail: detail)
+        if AuthRecoveryPolicy.shouldRetryBeforePrompting(auth, strikes: silentNeedsLoginStrikes) {
+            silentNeedsLoginStrikes += 1
+            deferAuthRecovery("앱 로그인은 아직 유효합니다. 잠시 후 자동으로 다시 연결합니다.")
+            return
+        }
+        requireInteractiveAuth(detail)
+    }
+
+    /// A silent recovery or keep-alive installed a fresh CLI pair.
+    func silentRecoverySucceeded() {
+        logAuthEvent(
+            authRecoveryRefreshAccountFirst ? "account_keepalive_ok" : "silent_recovery_ok"
+        )
+        silentNeedsLoginStrikes = 0
+        accountTokenCheckedAt = nil  // the renewal moved `pld_ut`; read it again
+        authRecoveryRefreshAccountFirst = false
+    }
+
+    /// Put an app-side auth step on the CLI's auth journal (no secrets).
+    func logAuthEvent(_ event: String, detail: String? = nil) {
+        var args = ["auth-log", "--event", event]
+        if let detail, !detail.isEmpty { args += ["--detail", detail] }
+        Task { _ = await self.runPlaudOutput(args: args, timeout: 15, showError: false) }
+    }
+
     /// Claim exactly one capture and unmount WebKit before Keychain is written.
     func claimSilentWebCapture() -> Bool {
         guard authRecoveryPhase == .webSession else { return false }
@@ -194,6 +257,8 @@ extension FileStore {
     /// Only a confirmed missing account session plus unusable access should
     /// interrupt the user. Access-only cURL users can continue using the app.
     func requireInteractiveAuth(_ detail: String? = nil) {
+        logAuthEvent("interactive_login_requested", detail: detail)
+        authRecoveryRefreshAccountFirst = false
         let generation = auth?.issuedAt ?? auth?.expiresAt ?? 0
         authMissingSessionGeneration = generation
         let needsLogin = AuthRecoveryPolicy.needsInteractiveLogin(auth)
@@ -210,6 +275,11 @@ extension FileStore {
 
     /// Timeout, network and local-store errors never prove session expiry.
     func deferAuthRecovery(_ detail: String) {
+        logAuthEvent(
+            authRecoveryRefreshAccountFirst ? "account_keepalive_deferred" : "recovery_deferred",
+            detail: detail
+        )
+        authRecoveryRefreshAccountFirst = false
         authRecoveryStatus = detail
         lastCommandError = nil
         selfHealCredentialIssuedAt = nil

@@ -47,12 +47,47 @@ final class AuthLifecycleTests: XCTestCase {
             ]))
         }
         let cookies = [
-            try cookie("pld_ut", ".plaud.ai", 1_900_000_000),
+            try cookie("pld_ut", ".plaud.ai", 1_799_000_000),
             try cookie("pld_urt", ".plaud.ai", 1_800_000_000),
             try cookie("pld_urt", ".evil.example", 1_950_000_000),
         ]
         XCTAssertEqual(PlaudWebCapturePolicy.accountSessionExpiry(cookies), 1_800_000_000)
         XCTAssertNil(PlaudWebCapturePolicy.accountSessionExpiry([try cookie("pld_ut", ".plaud.ai", 1)]))
+        // The 24-hour account token is a different cookie with its own end.
+        XCTAssertEqual(PlaudWebCapturePolicy.accountTokenExpiry(cookies), 1_799_000_000)
+        XCTAssertNil(PlaudWebCapturePolicy.accountTokenExpiry([try cookie("pld_ut", ".evil.example", 5)]))
+    }
+
+    // MARK: keeping the login's 24-hour account token alive
+
+    func testAccountTokenRenewedOnlyInsideTheLeadWindowWhileAlive() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowS = 1_800_000_000
+        func due(_ tokenIn: Int?, session: Int? = 1_900_000_000, last: Date? = nil) -> Bool {
+            AuthRecoveryPolicy.shouldRenewAccountToken(
+                tokenEnd: tokenIn.map { nowS + $0 }, sessionEnd: session, lastAttempt: last, now: now
+            )
+        }
+        XCTAssertFalse(due(nil), "no login cookie, nothing to renew")
+        XCTAssertFalse(due(20 * 3600), "plenty of time left")
+        XCTAssertTrue(due(5 * 3600))
+        XCTAssertTrue(due(10 * 60))
+        XCTAssertFalse(due(60), "about to lapse: the page renews it while booting")
+        XCTAssertFalse(due(-600), "already lapsed: left to recovery")
+        XCTAssertFalse(due(5 * 3600, session: nowS - 1), "the 30-day login itself is over")
+        XCTAssertFalse(due(5 * 3600, last: now.addingTimeInterval(-600)), "retry gap")
+        XCTAssertTrue(due(5 * 3600, last: now.addingTimeInterval(-3600)))
+    }
+
+    func testSignInAskedOnlyAfterRetriesWhileLoginIsOnRecord() {
+        XCTAssertTrue(AuthRecoveryPolicy.shouldRetryBeforePrompting(status(), strikes: 0))
+        XCTAssertTrue(AuthRecoveryPolicy.shouldRetryBeforePrompting(status(), strikes: 1))
+        XCTAssertFalse(AuthRecoveryPolicy.shouldRetryBeforePrompting(status(), strikes: 2))
+        XCTAssertFalse(AuthRecoveryPolicy.shouldRetryBeforePrompting(
+            status(accountSessionState: "expired"), strikes: 0))
+        XCTAssertFalse(AuthRecoveryPolicy.shouldRetryBeforePrompting(
+            status(accountSessionState: "missing"), strikes: 0))
+        XCTAssertFalse(AuthRecoveryPolicy.shouldRetryBeforePrompting(nil, strikes: 0))
     }
 
     func testCaptureEncodesLifecycleFieldsForTheCLI() throws {

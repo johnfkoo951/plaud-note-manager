@@ -34,7 +34,8 @@ const storage = new Map(Object.entries({
     workspaceId: 'test-workspace', domain: input.domain || 'https://api.plaud.ai',
     refreshToken: 'previous-refresh', refreshExpiresAt: 9999999999999,
     refresh_expires_at: 9999999999999
-  }])
+  }]),
+  ...(input.storage || {})
 }));
 const context = {
   URL, Headers, AbortController, Intl, Date, Promise,
@@ -51,6 +52,12 @@ const context = {
   fetch: async (url, options) => {
     calls.push({url, redirect: options?.redirect});
     if (input.invalidate) context.__plaudNativeCaptureGeneration = 'replacement';
+    if (input.pageRenewsAfterCall === calls.length) {
+      // Plaud's own page renews the account token while it boots.
+      storage.set('pld_session.meta', JSON.stringify({
+        ut_expire_at: Math.floor(Date.now() / 1000) + 86400
+      }));
+    }
     const next = input.responses[calls.length - 1];
     if (!next || next.error) throw new Error('network_unavailable');
     return { status: next.http, ok: next.http >= 200 && next.http < 300,
@@ -58,6 +65,7 @@ const context = {
   }
 };
 context.window = context;
+if (input.refreshAccountFirst !== undefined) context.refreshAccountFirst = input.refreshAccountFirst;
 (async () => {
   const result = await vm.runInNewContext(input.script, context);
   process.stdout.write(JSON.stringify({result, calls, messages,
@@ -211,3 +219,49 @@ process.stdout.write(JSON.stringify(messages));
     assert messages[0]["kind"] == "capture"
     assert messages[0]["generation"] == "current"
     assert messages[0]["url"] == "https://api-apne1.plaud.ai/list"
+
+
+ACCOUNT_RENEWED = {"http": 200, "body": {"status": 0, "data": {"ut_expires_in": 86400}}}
+
+
+def test_keepalive_renews_the_account_token_before_minting():
+    result = run_recovery([ACCOUNT_RENEWED, pair_response()], refreshAccountFirst=True)
+    assert result["result"]["status"] == "ok"
+    assert [call["url"].split("plaud.ai")[1] for call in result["calls"]] == [
+        "/auth/refresh-user-token",
+        "/user-app/auth/workspace/token/test-workspace",
+    ]
+
+
+def test_lapsed_account_token_lets_the_page_renew_first():
+    # The mint is refused while the page is still renewing the account token;
+    # the script waits for that renewal instead of racing it.
+    result = run_recovery([{"http": 401}, pair_response()], pageRenewsAfterCall=1)
+    assert result["result"]["status"] == "ok"
+    assert len(result["calls"]) == 2
+    assert not any("refresh-user-token" in call["url"] for call in result["calls"])
+
+
+def test_account_rejection_after_the_page_renewed_is_not_a_lapsed_login():
+    # Our renewal lost the race (the page moved the renewal cookie on), but the
+    # page's renewal landed: mint again rather than asking for sign-in.
+    result = run_recovery([{"http": 401}, {"http": 401}, pair_response()], pageRenewsAfterCall=2)
+    assert result["result"]["status"] == "ok"
+    assert "refresh-user-token" in result["calls"][1]["url"]
+
+
+def test_account_renewal_uses_the_login_region_domain():
+    storage = {"pld_plaud_user_api_domain": '{"domain":"https://api-apne1.plaud.ai"}'}
+    result = run_recovery([{"http": 401}, ACCOUNT_RENEWED, pair_response()], storage=storage)
+    assert result["result"]["status"] == "ok"
+    assert result["calls"][1]["url"] == "https://api-apne1.plaud.ai/auth/refresh-user-token"
+
+
+def test_account_renewal_follows_one_region_switch():
+    switch = {
+        "http": 200,
+        "body": {"status": -302, "data": {"domains": {"api": "https://api-euc1.plaud.ai"}}},
+    }
+    result = run_recovery([{"http": 401}, switch, ACCOUNT_RENEWED, pair_response()])
+    assert result["result"]["status"] == "ok"
+    assert result["calls"][2]["url"] == "https://api-euc1.plaud.ai/auth/refresh-user-token"

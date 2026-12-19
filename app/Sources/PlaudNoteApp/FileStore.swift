@@ -261,6 +261,14 @@ final class FileStore: ObservableObject {
     var proactiveMintHorizon: Int?
     /// Last time the app login's horizon (`pld_urt` expiry) was reported.
     var accountSessionReportedAt: Date?
+    /// Silent recovery should renew the login's account token before minting.
+    var authRecoveryRefreshAccountFirst = false
+    /// `pld_ut` expiry as last read from the login WebView's cookies.
+    var accountTokenEnd: Int?
+    var accountTokenCheckedAt: Date?
+    var accountTokenRenewalAttemptedAt: Date?
+    /// Silent recoveries that asked for sign-in while the login was on record.
+    var silentNeedsLoginStrikes = 0
 
     private var lastSyncAttempt: Date?
     private var cacheSyncRetryAfter: Date?

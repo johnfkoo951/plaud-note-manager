@@ -67,8 +67,18 @@ enum PlaudWebCapturePolicy {
 
     /// When the account session ends: the `pld_urt` cookie's expiry, epoch s.
     static func accountSessionExpiry(_ cookies: [HTTPCookie]) -> Int? {
+        cookieExpiry(named: "pld_urt", in: cookies)
+    }
+
+    /// When the login's 24-hour account token lapses: the `pld_ut` cookie's
+    /// expiry, epoch s. Plaud 4.0 workspace families die with it.
+    static func accountTokenExpiry(_ cookies: [HTTPCookie]) -> Int? {
+        cookieExpiry(named: "pld_ut", in: cookies)
+    }
+
+    private static func cookieExpiry(named name: String, in cookies: [HTTPCookie]) -> Int? {
         cookies
-            .filter { $0.name == "pld_urt" && trustedCookieDomain($0.domain) }
+            .filter { $0.name == name && trustedCookieDomain($0.domain) }
             .compactMap { $0.expiresDate?.timeIntervalSince1970 }
             .filter { $0.isFinite && $0 > 0 }
             .max()
@@ -210,6 +220,9 @@ struct PlaudWebLoginView: NSViewRepresentable {
     /// When true, use Plaud's persistent HttpOnly account session to mint a
     /// brand-new workspace credential pair. Interactive login leaves this off.
     var recoveryMode: Bool = false
+    /// Recovery only: renew the login's account token before minting, so the
+    /// fresh pair starts a full day before that token can lapse.
+    var refreshAccountFirst: Bool = false
     /// Bumped by the owner after a failed capture or a session clear. Each
     /// change resets the coordinator's one-shot capture latch and reloads the
     /// login page so a fresh attempt is possible.
@@ -219,7 +232,8 @@ struct PlaudWebLoginView: NSViewRepresentable {
         Coordinator(
             onCapture: onCapture,
             onStatus: onStatus,
-            recoveryMode: recoveryMode
+            recoveryMode: recoveryMode,
+            refreshAccountFirst: refreshAccountFirst
         )
     }
 
@@ -247,6 +261,7 @@ struct PlaudWebLoginView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        context.coordinator.refreshAccountFirst = recoveryMode && refreshAccountFirst
         guard context.coordinator.lastSeenGeneration != captureGeneration else { return }
         context.coordinator.invalidatePage(webView)
         webView.stopLoading()
@@ -316,15 +331,19 @@ struct PlaudWebLoginView: NSViewRepresentable {
         private let onCapture: (PlaudWebAuthCapture) -> Void
         private let onStatus: (String) -> Void
         private let recoveryMode: Bool
+        /// Updated from the view on every pass; read when recovery starts.
+        var refreshAccountFirst: Bool
 
         init(
             onCapture: @escaping (PlaudWebAuthCapture) -> Void,
             onStatus: @escaping (String) -> Void,
-            recoveryMode: Bool
+            recoveryMode: Bool,
+            refreshAccountFirst: Bool = false
         ) {
             self.onCapture = onCapture
             self.onStatus = onStatus
             self.recoveryMode = recoveryMode
+            self.refreshAccountFirst = recoveryMode && refreshAccountFirst
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -383,7 +402,10 @@ struct PlaudWebLoginView: NSViewRepresentable {
             // Promise instead of reporting an unsupported result immediately.
             webView.callAsyncJavaScript(
                 "return await \(plaudAccountSessionRecoveryScript);",
-                arguments: ["expectedWorkspaceId": workspaceID, "expectedDomain": domain],
+                arguments: [
+                    "expectedWorkspaceId": workspaceID, "expectedDomain": domain,
+                    "refreshAccountFirst": refreshAccountFirst,
+                ],
                 in: nil, in: .page
             ) { [weak self, weak webView] result in
                 DispatchQueue.main.async {
