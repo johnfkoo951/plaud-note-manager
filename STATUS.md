@@ -1,6 +1,15 @@
 # Plaud Note Manager — Development Status
 
-마지막 업데이트: 2026-12-15
+마지막 업데이트: 2026-12-20
+
+### 2026-12-20 v0.9.1 앱 로그인의 24시간 계정 토큰 유지
+- 증상: 12-16 앱 로그인(CLI 전용 계열 `app_mint`)이 다음 날 19:30 `-420`으로 끊김, 12-20 `auth expired` 알림. 앱 로그인 자체(30일)는 1-15까지 유효.
+- 원인: 4.0 워크스페이스 계열은 그 로그인의 24시간 계정 토큰(`pld_ut`)이 끝나면 같이 끊긴다(관찰 2회, `docs/PLAUD-ACCESS-LAYERS.md` §11.2.1). 앱은 계정 토큰을 갱신하지 않았고, 숨은 복구는 전역 도메인으로 계정 갱신을 시도하고 페이지의 자체 갱신과 경합했다.
+- [x] 앱이 계정 토큰 만료 6시간 전에 숨은 WebView로 갱신하고 그 밑에서 CLI 계열을 새로 발급(`AuthRecoveryPolicy.shouldRenewAccountToken`). 시험용 `defaults write com.cmdspace.PlaudNoteManager PlaudAccountTokenRenewLeadHours <h>`.
+- [x] 복구 스크립트: 계정 갱신은 저장된 지역 도메인(`api-apne1`)으로, `-302` 지역 전환 1회 추종, 만료된 계정 토큰은 페이지 갱신을 먼저 기다림.
+- [x] 30일 로그인이 유효한데 숨은 복구가 "로그인 필요"로 끝나면 두 번 재시도 후에만 로그인 창 요청.
+- [x] 인증 저널 `data/auth_journal.jsonl`(토큰은 8자 지문만) — `plaud auth-journal`, 앱 단계는 `plaud auth-log`.
+- 남은 것: 다음 갱신 주기에 저널로 유지 갱신 동작 확인.
 
 ### 2026-12-15 v0.9.0 Plaud 4.0 인증 내구성 (기획 `docs/PLAN-v0.9.md`, gpt-6.3-astra)
 - 증상: 툴바 `auth` 빨강. 원인은 녹음 API가 아니라 인증 수명주기 — 앱 계정 세션이 30일 고정 기한(11-13 → 12-13)으로 끝났고, 그 전에 CLI와 웹 페이지가 같은 갱신 계열을 나눠 쥔 탓에 계열이 폐기(`-420`)된 것으로 보인다. 근거는 `docs/PLAUD-ACCESS-LAYERS.md` §11.2.1.
