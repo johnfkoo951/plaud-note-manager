@@ -124,11 +124,12 @@ def transcribe_file(
     tmp_path: Path | None = None
     try:
         with PlaudClient(cfg) as client:
-            # Use the regular (mp3) URL for broad codec compatibility.
-            temp_resp = client._get_json(f"/file/temp-url/{file_id}")
-            url = temp_resp.get("temp_url") or temp_resp.get("temp_url_opus")
+            # The mp3 URL, from whichever API the account speaks: 3.x hands
+            # it out directly, 4.0 exports it (POST download/audio). The old
+            # /file/temp-url call failed for every 4.0 recording.
+            url = client.temp_url(file_id)
             if not url:
-                raise RuntimeError(f"missing temp_url for {file_id}")
+                raise RuntimeError(f"missing audio URL for {file_id}")
 
             with tempfile.NamedTemporaryFile(
                 prefix=f"plaud_{file_id}_", suffix=".mp3", delete=False
