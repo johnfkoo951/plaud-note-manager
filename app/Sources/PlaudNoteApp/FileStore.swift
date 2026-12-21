@@ -158,7 +158,8 @@ final class FileStore: ObservableObject {
     @Published var contentSearchHits: [String] = []
     /// file_id -> snippet (with « » around the matched span) for the matched
     /// rows. Only populated in content-search mode.
-    @Published var contentSnippets: [String: String] = [:]
+    @Published private(set) var contentMatches: [String: Database.SearchHit] = [:]
+    @Published private(set) var showingFilenameSuggestions = false
     /// Includes the debounce interval and the off-main SQLite read.
     @Published var contentSearchRunning: Bool = false
     /// The query the current `contentSearchHits` correspond to — used by the
@@ -569,13 +570,9 @@ final class FileStore: ObservableObject {
         }
     }
 
-    /// Derive the visible `files` list from the in-memory `masterFiles` master
-    /// set. Reproduces the four sidebar cases exactly as `Database.files(for:)`
-    /// did in SQL, plus a case-insensitive filename `contains(search)`.
-    /// Runs synchronously on the main actor — no DB hop, same render pass.
+    /// Resolve both search modes against the same in-memory sidebar scope.
     private func applyFilter() {
         let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let needle = trimmed.lowercased()
 
         // Content-search mode: when scope = 전체내용 and there's a non-empty
         // query, the visible set + ORDER come from the FTS hit list (relevance
@@ -583,6 +580,7 @@ final class FileStore: ObservableObject {
         // selection still narrows the result (search-within-selection).
         let contentMode = contentSearchScope && !trimmed.isEmpty
         if contentMode {
+            if showingFilenameSuggestions { showingFilenameSuggestions = false }
             // Never leave another query's rows actionable during debounce.
             guard trimmed == contentSearchQuery else {
                 if !files.isEmpty { files = [] }
@@ -604,16 +602,14 @@ final class FileStore: ObservableObject {
             return
         }
 
-        let result = masterFiles.compactMap { item -> PlaudFileVM? in
-            guard matchesSidebar(item.file, folderIDs: item.folderIDs,
-                                 sidebar: sidebar, searching: !needle.isEmpty) else { return nil }
-            if !needle.isEmpty {
-                guard (item.file.filename ?? "").lowercased().contains(needle)
-                else { return nil }
-            }
-            return item.file
+        let scoped = masterFiles.compactMap { item in
+            matchesSidebar(item.file, folderIDs: item.folderIDs, sidebar: sidebar,
+                           searching: !trimmed.isEmpty) ? item.file : nil
         }
-        if files != result { files = result }
+        let result = trimmed.isEmpty ? (files: scoped, suggested: false)
+            : RecordingQuery(trimmed).filenames(in: scoped)
+        if showingFilenameSuggestions != result.suggested { showingFilenameSuggestions = result.suggested }
+        if files != result.files { files = result.files }
     }
 
     /// Whether a file matches the sidebar selection. Shared by the normal and
@@ -664,7 +660,7 @@ final class FileStore: ObservableObject {
         guard contentSearchScope, !trimmed.isEmpty else {
             if contentSearchRunning || !contentSearchQuery.isEmpty {
                 contentSearchHits = []
-                contentSnippets = [:]
+                contentMatches = [:]
                 contentSearchQuery = ""
                 contentSearchRunning = false
                 contentSearchHasMore = false
@@ -697,7 +693,7 @@ final class FileStore: ObservableObject {
         let page = hits.prefix(limit)
         contentSearchHasMore = hits.count > limit
         contentSearchHits = page.map(\.fileID)
-        contentSnippets = Dictionary(page.map { ($0.fileID, $0.snippet) },
+        contentMatches = Dictionary(page.map { ($0.fileID, $0) },
                                      uniquingKeysWith: { first, _ in first })
         contentSearchQuery = query
         contentSearchRunning = false

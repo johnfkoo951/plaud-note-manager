@@ -1952,6 +1952,7 @@ private struct FileListView: View {
                 IMETextField(searchScopeContent ? "전체 내용 검색" : "파일명 검색",
                              text: $store.search, plain: true)
                     .frame(maxWidth: .infinity)
+                    .help("공백은 모두 포함 · \"예산 회의\"는 연속 구문 · -초안은 제외")
 
                 if store.contentSearchRunning {
                     ProgressView()
@@ -1997,6 +1998,10 @@ private struct FileListView: View {
 
             usageFilter
 
+            if !searchScopeContent && store.showingFilenameSuggestions {
+                Text("일치하는 파일명 없음 · 한 글자 다른 후보 \(store.files.count)건")
+                    .font(AppUI.metaFont).foregroundStyle(.secondary).padding(.bottom, 8)
+            }
             if searchScopeContent && !trimmedQuery.isEmpty
                 && store.contentSearchQuery == trimmedQuery && !store.files.isEmpty {
                 HStack {
@@ -2035,8 +2040,7 @@ private struct FileListView: View {
                             isSelected: store.selectedID == file.id,
                             density: rowDensity,
                             activity: activities[file.id] ?? [],
-                            snippet: searchScopeContent
-                                ? store.contentSnippets[file.id] : nil,
+                            match: searchScopeContent ? store.contentMatches[file.id] : nil,
                             onToggleStar: { store.toggleStar(file.id) })
                         .tag(Optional(file.id))
                         // Flat rows own their padding; zero insets keep the
@@ -2627,7 +2631,7 @@ private struct FileRow: View {
     var activity: [String] = []
     /// FTS snippet (with « » around the matched span) shown only in
     /// content-search mode; nil otherwise.
-    var snippet: String? = nil
+    var match: Database.SearchHit? = nil
     /// Clicking the dot/star slot toggles the star (small tap target only,
     /// so row selection elsewhere is untouched).
     let onToggleStar: () -> Void
@@ -2684,8 +2688,8 @@ private struct FileRow: View {
                 .accessibilityLabel(activity.joined(separator: ", "))
             }
             metaLine
-            if let snippet, !snippet.isEmpty {
-                snippetLine(snippet)
+            if let match {
+                snippetLine("\(match.tier.label) · \(match.snippet)")
             }
         }
         .padding(.horizontal, AppUI.spacingM)
@@ -3553,6 +3557,7 @@ enum PipelineStage {
 private struct DetailView: View {
     @ObservedObject var store: FileStore
     @State private var player: AVPlayer?
+    @State private var showingPassages = false
     /// KVO handle on the current player item's `status`. Held so we can surface
     /// a friendly error when streaming fails (e.g. an expired signed URL).
     @State private var statusObserver: NSKeyValueObservation?
@@ -3626,6 +3631,7 @@ private struct DetailView: View {
             }
             .onChange(of: store.selectedID) { _, _ in
                 statusObserver = nil
+                showingPassages = false
                 player?.pause()
                 player = nil
                 store.audioURL = nil
@@ -3817,6 +3823,20 @@ private struct DetailView: View {
             } label: {
                 Label(player == nil ? "Load audio" : "Reload",
                       systemImage: "waveform.circle")
+            }
+            if store.contentSearchScope, store.contentMatches[file.id] != nil,
+               store.contentSearchQuery == store.search.trimmingCharacters(in: .whitespacesAndNewlines),
+               let content = store.content {
+                Button { showingPassages = true } label: {
+                    Label("발화 찾기", systemImage: "text.magnifyingglass")
+                }
+                .help("검색어가 나온 Plaud 원문과 앞뒤 발화 확인 · 인용 복사")
+                .popover(isPresented: $showingPassages) {
+                    PassageBrowser(lines: content.utterances, query: store.contentSearchQuery,
+                                   fileID: file.id, title: file.filename ?? content.title ?? file.id,
+                                   player: player, copy: store.copyToClipboard)
+                        .id(file.id + store.contentSearchQuery)
+                }
             }
             if let player {
                 AudioPlayerView(player: player)
@@ -6448,3 +6468,81 @@ struct AudioPlayerView: NSViewRepresentable {
 //
 // `Color(hex:)` now lives in `ColorHex.swift` as an internal extension so it is
 // shared across the module instead of being fileprivate to this file.
+
+/// Fetch evidence only for the selected recording. Opening this popover never
+/// downloads audio; the user can opt in through the existing Load audio button.
+private struct PassageBrowser: View {
+    let lines: [RecordingUtterance]
+    let query: String
+    let fileID: String
+    let title: String
+    let player: AVPlayer?
+    let copy: (String) -> Void
+    @State private var hits: [RecordingUtterance.Passage]?
+    @State private var cursor = 0
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Plaud 원문 · \(query)").font(.headline).lineLimit(2)
+            if let hits, hits.indices.contains(cursor), lines.indices.contains(hits[cursor].range.upperBound) {
+                let passage = hits[cursor]
+                let index = passage.range.lowerBound
+                let line = lines[index]
+                HStack {
+                    Text("일치 구간 \(cursor + 1) / \(hits.count)").monospacedDigit()
+                    Spacer()
+                    Button("이전") { cursor -= 1 }.disabled(cursor == 0)
+                    Button("다음") { cursor += 1 }.disabled(cursor + 1 == hits.count)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(max(0, index - 1)...min(lines.count - 1, passage.range.upperBound + 1), id: \.self) { i in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(lines[i].timestamp)  \(lines[i].speaker ?? "")")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                Text(lines[i].content).textSelection(.enabled)
+                            }
+                            .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(passage.range.contains(i) ? Color.accentColor.opacity(0.12) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .frame(maxHeight: 300).id(index)
+                HStack {
+                    Button("\(line.timestamp)부터 재생") {
+                        player?.seek(to: CMTime(value: Int64(max(0, line.start_time)), timescale: 1000),
+                                     toleranceBefore: .zero, toleranceAfter: .zero)
+                        player?.play()
+                    }.disabled(player == nil)
+                    Spacer()
+                    Button(copied ? "복사됨" : "출처와 발화 복사") {
+                        copy(passage.citation(in: lines, fileID: fileID, title: title))
+                        copied = true
+                    }
+                }
+                if player == nil {
+                    Text("오디오를 들으려면 먼저 Load audio를 누르세요.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if hits == nil {
+                ProgressView().controlSize(.small)
+            } else {
+                Text("전사에서 일치하는 발화를 찾지 못했습니다. 제목이나 Plaud 요약도 확인하세요.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16).frame(width: 440)
+        .onChange(of: cursor) { _, _ in copied = false }
+        .task(id: lines) {
+            hits = nil
+            let result = await Task.detached(priority: .userInitiated) { [lines, query] in
+                RecordingUtterance.matches(in: lines, query: RecordingQuery(query))
+            }.value
+            guard !Task.isCancelled else { return }
+            cursor = result.indices.max { result[$0].coverage < result[$1].coverage } ?? 0
+            hits = result
+        }
+    }
+}

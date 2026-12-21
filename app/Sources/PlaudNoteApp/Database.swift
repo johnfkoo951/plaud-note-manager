@@ -144,6 +144,7 @@ struct FolderVM: Identifiable, Hashable, FetchableRecord {
 }
 
 struct FileContentVM {
+    let utterances: [RecordingUtterance]
     let title: String?
     let transcript: String
     let outline: String
@@ -1298,13 +1299,25 @@ final class Database: @unchecked Sendable {
          .joined()
     }
 
+    enum MatchTier: Int {
+        case exactTitle, titlePhrase, title, mixed, body
+        var label: String {
+            switch self {
+            case .exactTitle: return "제목 일치"
+            case .titlePhrase: return "제목 구문"
+            case .title: return "제목"
+            case .mixed: return "제목+본문"
+            case .body: return "본문"
+            }
+        }
+    }
+
     struct SearchHit {
         let fileID: String
         let snippet: String
+        var tier: MatchTier = .body
     }
 
-    /// Bind the current sidebar/stage membership as one parameter. Applying it
-    /// after LIMIT would hide hits behind other folders' more relevant matches.
     func searchContent(_ query: String, fileIDs: [String], limit: Int) -> [SearchHit] {
         read { db in
             try Self.searchContent(in: db, query: query, fileIDs: fileIDs, limit: limit)
@@ -1313,41 +1326,45 @@ final class Database: @unchecked Sendable {
 
     static func searchContent(in db: GRDB.Database, query: String, fileIDs: [String],
                               limit: Int) throws -> [SearchHit] {
-        let terms = query.precomposedStringWithCanonicalMapping
-            .split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !terms.isEmpty, !fileIDs.isEmpty, limit > 0 else { return [] }
+        let parsed = RecordingQuery(query)
+        guard !parsed.terms.isEmpty, !fileIDs.isEmpty, limit > 0 else { return [] }
         let ids = String(decoding: try JSONEncoder().encode(fileIDs), as: UTF8.self)
-        let scope = "file_id IN (SELECT value FROM json_each(?))"
         let indexed = try db.tableExists("recording_fts")
-        if indexed && terms.allSatisfy({ $0.unicodeScalars.count >= 3 }) {
-            let match = terms
-                .map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
-                .joined(separator: " AND ")
-            // -1 lets FTS pick the title when no term occurs in the body.
-            if let rows = try? Row.fetchAll(db, sql: """
-                SELECT file_id, snippet(recording_fts, -1, '«', '»', '…', 12) AS snippet
-                  FROM recording_fts
-                 WHERE recording_fts MATCH ? AND \(scope)
-                 ORDER BY bm25(recording_fts, 0.0, 10.0, 1.0), rowid
-                 LIMIT ?
-                """, arguments: [match, ids, limit]) {
-                return rows.map { SearchHit(fileID: $0["file_id"], snippet: $0["snippet"] ?? "") }
-            }
+        let long = parsed.terms.filter { $0.unicodeScalars.count >= 3 }
+        if indexed, !long.isEmpty,
+           let hits = try? searchHits(db, parsed, ids, limit, indexed: true, matching: long) {
+            return hits
         }
+        return try searchHits(db, parsed, ids, limit, indexed: indexed, matching: [])
+    }
 
-        // Without an index search only spoken content, never JSON field names.
-        let source = indexed ? "recording_fts" : """
-            (SELECT rowid, file_id, title, COALESCE(summary_md, '') || char(10) ||
-                COALESCE((SELECT group_concat(json_extract(value, '$.content'), ' ')
-                            FROM json_each(CASE WHEN json_valid(transcript) THEN transcript END)
-                           WHERE type = 'object'), '') AS body
-               FROM file_content)
+    private static func searchHits(_ db: GRDB.Database, _ query: RecordingQuery, _ ids: String,
+                                   _ limit: Int, indexed: Bool, matching: [String]) throws -> [SearchHit] {
+        let terms = query.terms
+        let phrase = terms.joined(separator: " ")
+        let contains = "instr(lower(COALESCE(title, '')), lower(?)) > 0"
+        let inTitle = Array(repeating: contains, count: terms.count)
+        let tier = """
+            CASE WHEN title = ? COLLATE NOCASE THEN 0
+                 WHEN \(contains) THEN 1
+                 WHEN \(inTitle.joined(separator: " AND ")) THEN 2
+                 WHEN \(inTitle.joined(separator: " OR ")) THEN 3 ELSE 4 END
             """
-        let clause = terms.map { _ in
-            "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
-        }.joined(separator: " AND ")
-        var args: [DatabaseValueConvertible] = [ids]
-        for term in terms {
+        // Bind membership once, before LIMIT. A mixed query uses long words
+        // to narrow candidates before checking short words and exclusions.
+        var filters = ["file_id IN (SELECT value FROM json_each(?))"]
+        var args: [DatabaseValueConvertible] = [phrase, phrase]
+        args.append(contentsOf: terms + terms)
+        args.append(ids)
+        if !matching.isEmpty {
+            filters.append("recording_fts MATCH ?")
+            args.append(matching.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+                .joined(separator: " AND "))
+        }
+        let remaining = terms.filter { !matching.contains($0) }
+        let clause = "(COALESCE(title, '') LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
+        for (offset, term) in (remaining + query.excluded).enumerated() {
+            filters.append(offset < remaining.count ? clause : "NOT " + clause)
             let escaped = term.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "%", with: "\\%")
                 .replacingOccurrences(of: "_", with: "\\_")
@@ -1355,17 +1372,36 @@ final class Database: @unchecked Sendable {
             args.append(contentsOf: [like, like])
         }
         args.append(limit)
-        // Do not materialize hundreds of complete transcripts at once.
-        let rows = try Row.fetchCursor(db, sql: """
-            SELECT file_id, title, body
-              FROM \(source)
-             WHERE \(scope) AND \(clause)
-             ORDER BY rowid LIMIT ?
-            """, arguments: StatementArguments(args))
+        let source = indexed ? "recording_fts" : """
+            (SELECT rowid, file_id, title, COALESCE(summary_md, '') || char(10) ||
+                COALESCE((SELECT group_concat(json_extract(value, '$.content'), ' ')
+                            FROM json_each(CASE WHEN json_valid(transcript) THEN transcript END)
+                           WHERE type = 'object'), '') AS body
+               FROM file_content)
+            """
+        let rank = matching.isEmpty ? "0.0" : "bm25(recording_fts, 0.0, 10.0, 1.0)"
+        let projection = remaining.isEmpty
+            ? "file_id, snippet(recording_fts, -1, '«', '»', '…', 12) AS snippet," : ""
+        var sql = """
+            SELECT \(projection) rowid AS rid, \(tier) AS tier, \(rank) AS score
+              FROM \(source) WHERE \(filters.joined(separator: " AND "))
+             ORDER BY tier, score, rid LIMIT ?
+            """
+        if !remaining.isEmpty {
+            // Never put full transcripts in a temporary sort table.
+            sql = """
+                WITH page AS MATERIALIZED (\(sql))
+                SELECT file_id, title, body, tier FROM page JOIN \(source) AS src
+                  ON src.rowid = page.rid ORDER BY tier, score, rid
+                """
+        }
+        let rows = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(args))
         var hits: [SearchHit] = []
         while let row = try rows.next() {
-            let snippet = likeSnippet(body: row["body"] ?? "", title: row["title"] ?? "", terms: terms)
-            hits.append(SearchHit(fileID: row["file_id"], snippet: snippet))
+            let snippet: String = remaining.isEmpty ? (row["snippet"] ?? "")
+                : likeSnippet(body: row["body"] ?? "", title: row["title"] ?? "", terms: terms)
+            hits.append(SearchHit(fileID: row["file_id"], snippet: snippet,
+                                  tier: MatchTier(rawValue: row["tier"]) ?? .body))
         }
         return hits
     }
@@ -1717,9 +1753,12 @@ final class Database: @unchecked Sendable {
             let keywordsJSON: String = row["keywords"] ?? "[]"
             let summaryMD: String? = row["summary_md"]
             let extraJSON: String = row["summary_extra"] ?? "[]"
+            let utterances = (try? JSONDecoder().decode([RecordingUtterance].self,
+                                                        from: Data(transcriptJSON.utf8))) ?? []
             return FileContentVM(
+                utterances: utterances,
                 title: row["title"],
-                transcript: Self.formatTranscript(transcriptJSON),
+                transcript: utterances.map(\.line).joined(separator: "\n"),
                 outline: Self.formatOutline(outlineJSON),
                 summaries: Self.assembleSummaries(primary: summaryMD, extraJSON: extraJSON),
                 keywords: (try? JSONDecoder().decode([String].self,
@@ -1740,17 +1779,6 @@ final class Database: @unchecked Sendable {
             out.append(SummaryVM(id: "extra-\(i)", title: "Template \(i + 1)", body: body))
         }
         return out
-    }
-
-    private static func formatTranscript(_ json: String) -> String {
-        struct Seg: Decodable { let start_time: Int; let content: String; let speaker: String? }
-        guard let arr = try? JSONDecoder().decode([Seg].self,
-            from: Data(json.utf8)) else { return "" }
-        return arr.map { seg in
-            let s = max(0, seg.start_time / 1000)
-            let ts = formatMinSec(s)
-            return "[\(ts)] \(seg.speaker ?? ""): \(seg.content)"
-        }.joined(separator: "\n")
     }
 
     private static func formatOutline(_ json: String) -> String {

@@ -2285,33 +2285,23 @@ def classify_recordings(
 
 @safe_command(name="search")
 def search_cmd(
-    query: str = typer.Argument(..., help="Free text — matches title, transcript, summary."),
-    limit: int = typer.Option(50, "--limit"),
+    query: str = typer.Argument(..., help='All terms must match. Use "exact phrase" and -exclude.'),
+    limit: int = typer.Option(50, "--limit", min=1),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
     """Full-content search across cached recordings (FTS5, Korean substring OK)."""
-    storage = Storage()
-    hits = storage.search_recordings(query, limit=limit)
+    hits = Storage().search_recordings(query, limit=limit)
     if json_out:
-        out = []
-        for h in hits:
-            row = storage.get_file_row(h["file_id"])
-            out.append(
-                {
-                    "file_id": h["file_id"],
-                    "filename": (row["filename"] if row else None),
-                    "snippet": h["snippet"],
-                }
-            )
-        _emit_json({"query": query, "count": len(out), "hits": out})
+        _emit_json({"query": query, "count": len(hits), "hits": hits})
         return
     if not hits:
-        console.print(f"[yellow]no matches[/yellow] for {query!r}")
+        console.print(f"[yellow]no matches[/yellow] for {escape(repr(query))}")
         return
     for h in hits:
-        row = storage.get_file_row(h["file_id"])
-        name = (row["filename"] if row else None) or h["file_id"]
-        console.print(f"[bold]{name}[/bold]  [dim]{h['file_id']}[/dim]")
+        name = h["filename"] or h["file_id"]
+        console.print(
+            f"[bold]{escape(name)}[/bold]  [dim]{escape(h['file_id'])} · {h['match']}[/dim]"
+        )
         if h["snippet"]:
             console.print(f"  {h['snippet']}", markup=False, emoji=False)
 

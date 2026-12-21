@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from core.models import FileContent, SummaryBlock, TranscriptSegment
 from core.storage import Storage
 
@@ -153,3 +155,78 @@ def test_decomposed_query_matches_normalized_korean(tmp_path: Path) -> None:
         assert storage.search_recordings(unicodedata.normalize("NFD", query)) == (
             storage.search_recordings(query)
         )
+
+
+def test_title_tiers_apply_before_limit_even_for_short_and_mixed_terms(tmp_path: Path) -> None:
+    storage = Storage(db_path=tmp_path / "t.db")
+    for key, title, body in [
+        ("body", "자료 모음", "예산 회의 신규사업 일정 지식 관리 " * 12),
+        ("mixed", "예산 보충", "회의에서 대화"),
+        ("draft", "예산 회의 초안", "신규사업 논의"),
+        ("spaced", "회의 자료", "예산 세부 회의"),
+        ("title", "예산 회의", "계획"),
+        ("exact", "신규사업", "검토"),
+        ("phrase", "지식 관리", "교육"),
+        ("reverse", "관리 지식", "문서"),
+    ]:
+        storage.save_content(
+            FileContent(
+                file_id=key,
+                title=title,
+                transcript=[TranscriptSegment(start_time=0, end_time=1000, content=body)],
+            ),
+            now=1,
+        )
+    for indexed in (True, False):
+        storage._fts_ok = indexed
+
+        def ids(query, limit=20):
+            return [hit["file_id"] for hit in storage.search_recordings(query, limit=limit)]
+
+        assert ids("예산 회의", 1) == ["title"]
+        assert ids("예산 회의 -초안") == ["title", "mixed", "spaced", "body"]
+        assert ids('"예산 회의"') == ["title", "draft", "body"]
+        assert ids('예산 -"회의 초안"') == ["mixed", "title", "body", "spaced"]
+        assert ids('"지식 관리"') == ["phrase", "body"]
+        assert ids("지식 관리") == ["phrase", "reverse", "body"]
+        assert ids("신규사업 -초안") == ["exact", "body"]
+        assert ids("신규사업 회의 -일정") == ["draft"]
+        assert ids("-초안") == []
+        assert ids('""') == []
+        assert ids('"지식 관리') == ["phrase", "body"]
+        assert [h["match"] for h in storage.search_recordings("예산 회의")] == [
+            "exact_title",
+            "title_phrase",
+            "mixed",
+            "mixed",
+            "body",
+        ]
+
+
+def test_exclusions_are_literal_and_never_parsed_as_fts_syntax(tmp_path: Path) -> None:
+    storage = _seed(tmp_path)
+    for term in ["%", "_", "\\", "OR", "*"]:
+        assert storage.search_recordings(f"에이전트 -{term}")[0]["file_id"] == "a"
+    assert storage.search_recordings('에이전트 -"지식 관리"') == []
+    assert storage.search_recordings('"회의 AI"') == []
+
+
+def test_cli_reports_match_and_current_filename_in_one_read(tmp_path, monkeypatch) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from cli import main
+    from core.models import PlaudFile
+
+    storage = _seed(tmp_path)
+    storage.upsert_file(PlaudFile(id="a", filename="[회의] 새 제목"), now=2)
+    monkeypatch.setattr(main, "Storage", lambda: storage)
+    monkeypatch.setattr(storage, "get_file_row", lambda *_: pytest.fail("per-hit DB call"))
+    for term in ["에이전트", "회의"]:
+        result = CliRunner().invoke(main.app, ["search", f"{term} -초안", "--json"])
+        assert result.exit_code == 0, result.output
+        (hit,) = json.loads(result.stdout)["hits"]
+        assert hit["filename"] == "[회의] 새 제목"
+        assert hit["match"] == "title_phrase"
+        assert f"«{term}»" in hit["snippet"]

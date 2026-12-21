@@ -48,11 +48,11 @@ final class ContentSearchTests: XCTestCase {
         store.usageStages = []
         store.sidebar = .tagPrefix("project")
         await settle()
-        XCTAssertEqual(store.contentSnippets, ["r201": "예산"])
+        XCTAssertEqual(store.contentMatches.mapValues(\.snippet), ["r201": "예산"])
         store.search = "새 검색"
         store.search = ""
         XCTAssertFalse(store.contentSearchRunning)
-        XCTAssertTrue(store.contentSnippets.isEmpty)
+        XCTAssertTrue(store.contentMatches.isEmpty)
         XCTAssertFalse(store.contentSearchHasMore)
     }
 
@@ -125,5 +125,68 @@ final class ContentSearchTests: XCTestCase {
             XCTAssertTrue(try Database.searchContent(
                 in: db, query: "start_time", fileIDs: ["a", "b"], limit: 10).isEmpty)
         }
+    }
+}
+
+extension ContentSearchTests {
+    func testTitleTiersPhrasesAndExclusions() throws {
+        let queue = try index()
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO recording_fts VALUES ('body','자료 모음','예산 회의 신규사업 일정 지식 관리');
+                INSERT INTO recording_fts VALUES ('mixed','예산 보충','회의에서 대화');
+                INSERT INTO recording_fts VALUES ('draft','예산 회의 초안','신규사업 논의');
+                INSERT INTO recording_fts VALUES ('spaced','회의 자료','예산 세부 회의');
+                INSERT INTO recording_fts VALUES ('title','예산 회의','계획');
+                INSERT INTO recording_fts VALUES ('exact','신규사업','검토');
+                INSERT INTO recording_fts VALUES ('phrase','지식 관리','교육');
+                INSERT INTO recording_fts VALUES ('reverse','관리 지식','문서');
+                """)
+            let all = ["body", "mixed", "draft", "spaced", "title", "exact", "phrase", "reverse"]
+            func ids(_ query: String, _ limit: Int = 10) throws -> [String] {
+                try Database.searchContent(in: db, query: query, fileIDs: all, limit: limit).map(\.fileID)
+            }
+            XCTAssertEqual(try ids("예산 회의", 1), ["title"])
+            XCTAssertEqual(try ids("예산 회의 -초안"), ["title", "mixed", "spaced", "body"])
+            XCTAssertEqual(try ids(#""예산 회의""#), ["title", "draft", "body"])
+            XCTAssertEqual(try ids(#"예산 -"회의 초안""#), ["mixed", "title", "body", "spaced"])
+            XCTAssertEqual(try ids("지식 관리"), ["phrase", "reverse", "body"])
+            XCTAssertEqual(try ids(#""지식 관리""#), ["phrase", "body"])
+            XCTAssertEqual(try ids("신규사업 -초안"), ["exact", "body"])
+            XCTAssertEqual(try ids("신규사업 회의 -일정"), ["draft"])
+            XCTAssertEqual(try ids("-초안"), [])
+            XCTAssertEqual(try ids("회의 -% -_"), try ids("회의"))
+        }
+    }
+
+    func testFilenameFallbackOnlyForSingleUnquotedLongWord() {
+        let files = ["예산 초안 회의", "예산 회의", "Obsidian guide", "프로젝트계획"].map {
+            PlaudFileVM(row: Row(["id": $0, "filename": $0]))
+        }
+        func found(_ query: String) -> [String] { RecordingQuery(query).filenames(in: files).files.map(\.id) }
+        XCTAssertEqual(found("회의 예산 -초안"), ["예산 회의"])
+        XCTAssertEqual(found(#""예산 회의""#), ["예산 회의"])
+        for typo in ["obsidain", "obsidin", "obsidiian", "obsidien"] {
+            XCTAssertEqual(found(typo), ["Obsidian guide"])
+            XCTAssertTrue(RecordingQuery(typo).filenames(in: files).suggested)
+        }
+        XCTAssertEqual(found("프로젝트게획"), ["프로젝트계획"])
+        for strict in ["예산안", "obsidin -회의", "obsidian2", #""obsidin""#, "obsidenx"] {
+            XCTAssertTrue(found(strict).isEmpty)
+        }
+        XCTAssertFalse(RecordingQuery("obsidian").filenames(in: files).suggested)
+    }
+
+    func testPassagesKeepTimestampsSpeakersAndSurroundingSpeechSeparate() {
+        let lines = [RecordingUtterance(start_time: 0, content: "예산", speaker: nil),
+                     RecordingUtterance(start_time: 65230, content: "🎧 예산 회의", speaker: "A"),
+                     RecordingUtterance(start_time: 70200, content: "결정입니다", speaker: "B"),
+                     RecordingUtterance(start_time: 78000, content: "다음 안건", speaker: "C")]
+        let hits = RecordingUtterance.matches(in: lines, query: RecordingQuery(#"예산 "회의 결정" -초안"#))
+        XCTAssertEqual(hits.map(\.range), [0...0, 1...2])
+        XCTAssertEqual(hits.map(\.coverage), [1, 2])
+        let citation = hits[1].citation(in: lines, fileID: "sample", title: "회의 기록")
+        XCTAssertEqual(citation, "회의 기록 · plaudnote://open?id=sample\n[1:05] A: 🎧 예산 회의\n[1:10] B: 결정입니다")
+        XCTAssertTrue(RecordingUtterance.matches(in: lines, query: RecordingQuery("제목에만")).isEmpty)
     }
 }

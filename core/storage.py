@@ -225,69 +225,101 @@ class Storage:
             return conn.execute("SELECT COUNT(*) FROM recording_fts").fetchone()[0]
 
     def search_recordings(self, query: str, *, limit: int = 200) -> list[dict]:
-        """Full-content search over title + transcript + summary. Returns
-        [{file_id, snippet}] ordered by relevance. Uses trigram FTS5 when every
-        term is >=3 chars (fast); otherwise falls back to a LIKE scan so short
-        Korean terms (2 chars) still match."""
-        terms = unicodedata.normalize("NFC", query).split()
-        if not terms:
+        """Search cached recordings. Terms are ANDed, quotes group phrases, '-' excludes."""
+        terms, excluded = [], []
+        for match in re.finditer(
+            r'(?:^|\s)(-?)(?:"([^"]*)"?|(\S+))', unicodedata.normalize("NFC", query)
+        ):
+            term = (match[2] or match[3] or "").strip()
+            if term:
+                (excluded if match[1] else terms).append(term)
+        if not terms or limit <= 0:
             return []
         with self._connect() as conn:
-            if self._fts_ok and all(len(t) >= 3 for t in terms):
-                hits = self._search_fts(conn, terms, limit)
-                if hits is not None:
-                    return hits
-            return self._search_like(conn, terms, limit)
+            indexed = [t for t in terms if len(t) >= 3]
+            if self._fts_ok and indexed:
+                try:
+                    return self._search_hits(conn, terms, excluded, indexed, limit)
+                except sqlite3.OperationalError:
+                    # An unavailable MATCH is different from a valid zero-hit search.
+                    pass
+            return self._search_like(conn, terms, excluded, limit)
 
-    def _search_fts(self, conn, terms: list[str], limit: int) -> list[dict] | None:
-        match = " AND ".join('"' + t.replace('"', '""') + '"' for t in terms)
-        try:
-            rows = conn.execute(
-                """
-                SELECT file_id,
-                       snippet(recording_fts, -1, '«', '»', '…', 12) AS snippet
-                  FROM recording_fts
-                 WHERE recording_fts MATCH ?
-                 ORDER BY bm25(recording_fts, 0.0, 10.0, 1.0), rowid
-                 LIMIT ?
-                """,
-                (match, limit),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return None
-        return [{"file_id": r["file_id"], "snippet": r["snippet"] or ""} for r in rows]
+    def _search_like(
+        self, conn: sqlite3.Connection, terms: list[str], excluded: list[str], limit: int
+    ) -> list[dict]:
+        return self._search_hits(conn, terms, excluded, [], limit)
 
-    def _search_like(self, conn, terms: list[str], limit: int) -> list[dict]:
-        if self._fts_ok:
-            source = "recording_fts"
-        else:
-            # Match spoken text, not JSON property names such as start_time.
+    def _search_hits(
+        self,
+        conn: sqlite3.Connection,
+        terms: list[str],
+        excluded: list[str],
+        indexed: list[str],
+        limit: int,
+    ) -> list[dict]:
+        # Same field tiers as Database.searchContent. Rank *before* LIMIT, even
+        # for two-syllable words where a trigram index has no useful tokens.
+        phrase = " ".join(terms)
+        contains = "instr(lower(COALESCE(title, '')), lower(?)) > 0"
+        in_title = [contains] * len(terms)
+        tier = f"""CASE WHEN title = ? COLLATE NOCASE THEN 0
+                        WHEN {contains} THEN 1
+                        WHEN {" AND ".join(in_title)} THEN 2
+                        WHEN {" OR ".join(in_title)} THEN 3 ELSE 4 END"""
+        params = [phrase, phrase, *terms, *terms]
+        filters = []
+        if indexed:
+            filters.append("recording_fts MATCH ?")
+            params.append(" AND ".join('"' + t.replace('"', '""') + '"' for t in indexed))
+        remaining = [t for t in terms if t not in indexed]
+        for t in remaining + excluded:
+            escaped = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.extend([f"%{escaped}%"] * 2)
+        clause = "(COALESCE(title, '') LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
+        filters.extend([clause] * len(remaining))
+        filters.extend(["NOT " + clause] * len(excluded))
+        params.append(limit)
+        source = "recording_fts"
+        if not self._fts_ok:
             conn.create_function("plaud_transcript_text", 1, self._transcript_text)
             source = (
-                "(SELECT file_id, title, COALESCE(summary_md, '') || char(10) || "
+                "(SELECT rowid, file_id, title, COALESCE(summary_md, '') || char(10) || "
                 "plaud_transcript_text(transcript) AS body FROM file_content)"
             )
-        where = " AND ".join("(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')" for _ in terms)
-        params: list = []
-        for t in terms:
-            escaped = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            like = f"%{escaped}%"
-            params += [like, like]
-        params.append(limit)
-        rows = conn.execute(
-            f"""
-            SELECT file_id, title, body
-              FROM {source}
-             WHERE {where}
-             LIMIT ?
-            """,
-            params,
+        rank = "bm25(recording_fts, 0.0, 10.0, 1.0)" if indexed else "0.0"
+        use_snippet = not remaining
+        projection = (
+            "file_id, snippet(recording_fts, -1, '«', '»', '…', 12) AS snippet,"
+            if use_snippet
+            else ""
         )
-        # Stream rows: never retain a page of full transcripts for short previews.
-        return [
-            {"file_id": r["file_id"], "snippet": self._like_snippet(r["body"], r["title"], terms)}
-            for r in rows
-        ]
+        sql = f"""SELECT {projection} rowid AS rid, {tier} AS tier, {rank} AS score
+                    FROM {source} WHERE {" AND ".join(filters)}
+                   ORDER BY tier, score, rid LIMIT ?"""
+        # Keep full transcripts out of the sort and resolve the entire page of
+        # filenames in this read, not one new SQLite connection per result.
+        fields = "page.file_id, page.snippet" if use_snippet else "src.file_id, src.title, src.body"
+        join = "" if use_snippet else f"JOIN {source} AS src ON src.rowid = page.rid"
+        sql = f"""WITH page AS MATERIALIZED ({sql})
+                  SELECT {fields}, tier, f.filename FROM page {join}
+                  LEFT JOIN files AS f ON f.id = file_id ORDER BY tier, score, rid"""
+        hits = []
+        for row in conn.execute(sql, params):
+            snippet = (
+                row["snippet"]
+                if use_snippet
+                else self._like_snippet(row["body"], row["title"], terms)
+            )
+            hits.append(
+                {
+                    "file_id": row["file_id"],
+                    "filename": row["filename"],
+                    "snippet": snippet or "",
+                    "match": ("exact_title", "title_phrase", "title", "mixed", "body")[row["tier"]],
+                }
+            )
+        return hits
 
     @staticmethod
     def _like_snippet(body: str | None, title: str | None, terms: list[str]) -> str:
