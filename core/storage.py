@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -227,7 +229,7 @@ class Storage:
         [{file_id, snippet}] ordered by relevance. Uses trigram FTS5 when every
         term is >=3 chars (fast); otherwise falls back to a LIKE scan so short
         Korean terms (2 chars) still match."""
-        terms = [t for t in query.split() if t.strip()]
+        terms = unicodedata.normalize("NFC", query).split()
         if not terms:
             return []
         with self._connect() as conn:
@@ -243,10 +245,10 @@ class Storage:
             rows = conn.execute(
                 """
                 SELECT file_id,
-                       snippet(recording_fts, 2, '«', '»', '…', 12) AS snippet
+                       snippet(recording_fts, -1, '«', '»', '…', 12) AS snippet
                   FROM recording_fts
                  WHERE recording_fts MATCH ?
-                 ORDER BY bm25(recording_fts, 0.0, 10.0, 1.0)
+                 ORDER BY bm25(recording_fts, 0.0, 10.0, 1.0), rowid
                  LIMIT ?
                 """,
                 (match, limit),
@@ -280,12 +282,28 @@ class Storage:
              LIMIT ?
             """,
             params,
-        ).fetchall()
-        out = []
-        for r in rows:
-            text = r["body"] or r["title"] or ""
-            out.append({"file_id": r["file_id"], "snippet": text[:120]})
-        return out
+        )
+        # Stream rows: never retain a page of full transcripts for short previews.
+        return [
+            {"file_id": r["file_id"], "snippet": self._like_snippet(r["body"], r["title"], terms)}
+            for r in rows
+        ]
+
+    @staticmethod
+    def _like_snippet(body: str | None, title: str | None, terms: list[str]) -> str:
+        # Prefer the actual utterance to a title. SQLite LIKE folds ASCII only.
+        for text in (body or "", title or ""):
+            for term in terms:
+                match = re.search(re.escape(term), text, re.IGNORECASE | re.ASCII)
+                if match:
+                    start, end = match.span()
+                    left, right = max(0, start - 12), end + 60
+                    return (
+                        ("…" if left else "")
+                        + f"{text[left:start]}«{match[0]}»{text[end:right]}"
+                        + ("…" if right < len(text) else "")
+                    )
+        return ""
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         # Version-gate the (idempotent) migrations so an up-to-date DB skips the

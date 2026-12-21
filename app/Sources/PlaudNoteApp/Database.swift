@@ -1298,79 +1298,91 @@ final class Database: @unchecked Sendable {
          .joined()
     }
 
-    /// One full-content search hit: the recording id plus an FTS snippet
-    /// with the matched span wrapped in « ».
     struct SearchHit {
         let fileID: String
         let snippet: String
     }
 
-    /// Full-content search over title + transcript + summary, run natively
-    /// against the local SQLite instead of shelling out to `plaud search`
-    /// (which cost ~300ms of `uv run` + Python import per keystroke burst).
-    ///
-    /// Mirrors `core/storage.py::search_recordings` exactly so both surfaces
-    /// rank identically: trigram FTS5 when every term is >= 3 chars, else a
-    /// LIKE scan so 2-char Korean terms still match.
-    func searchContent(_ query: String, limit: Int = 200) -> [SearchHit] {
-        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !terms.isEmpty else { return [] }
-        if terms.allSatisfy({ $0.count >= 3 }) {
-            if let hits = searchFTS(terms: terms, limit: limit) { return hits }
-        }
-        return searchLike(terms: terms, limit: limit)
-    }
-
-    private func searchFTS(terms: [String], limit: Int) -> [SearchHit]? {
-        let match = terms
-            .map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
-            .joined(separator: " AND ")
-        return read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT file_id,
-                       snippet(recording_fts, 2, '«', '»', '…', 12) AS snippet
-                  FROM recording_fts
-                 WHERE recording_fts MATCH ?
-                 ORDER BY bm25(recording_fts, 0.0, 10.0, 1.0)
-                 LIMIT ?
-            """, arguments: [match, limit]).map { row in
-                SearchHit(fileID: row["file_id"] ?? "",
-                          snippet: row["snippet"] ?? "")
-            }
-        }
-    }
-
-    private func searchLike(terms: [String], limit: Int) -> [SearchHit] {
-        return read { db in
-            // Use the decoded spoken-text index for short Korean queries too;
-            // '%' and '_' are search text, not SQL wildcard operators.
-            let indexed = try db.tableExists("recording_fts")
-            let source = indexed ? "recording_fts" :
-                "(SELECT file_id, title, COALESCE(summary_md, '') || char(10) || COALESCE(transcript, '') AS body FROM file_content)"
-            let clause = terms.map { _ in
-                "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
-            }.joined(separator: " AND ")
-            var args: [DatabaseValueConvertible] = []
-            for term in terms {
-                let escaped = term.replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "%", with: "\\%")
-                    .replacingOccurrences(of: "_", with: "\\_")
-                let like = "%\(escaped)%"
-                args.append(contentsOf: [like, like])
-            }
-            args.append(limit)
-            return try Row.fetchAll(db, sql: """
-                SELECT file_id, title, body
-                  FROM \(source)
-                 WHERE \(clause)
-                 LIMIT ?
-            """, arguments: StatementArguments(args)).map { row in
-                let body: String = row["body"] ?? ""
-                let text: String = body.isEmpty ? (row["title"] ?? "") : body
-                return SearchHit(fileID: row["file_id"] ?? "",
-                                 snippet: String(text.prefix(120)))
-            }
+    /// Bind the current sidebar/stage membership as one parameter. Applying it
+    /// after LIMIT would hide hits behind other folders' more relevant matches.
+    func searchContent(_ query: String, fileIDs: [String], limit: Int) -> [SearchHit] {
+        read { db in
+            try Self.searchContent(in: db, query: query, fileIDs: fileIDs, limit: limit)
         } ?? []
+    }
+
+    static func searchContent(in db: GRDB.Database, query: String, fileIDs: [String],
+                              limit: Int) throws -> [SearchHit] {
+        let terms = query.precomposedStringWithCanonicalMapping
+            .split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty, !fileIDs.isEmpty, limit > 0 else { return [] }
+        let ids = String(decoding: try JSONEncoder().encode(fileIDs), as: UTF8.self)
+        let scope = "file_id IN (SELECT value FROM json_each(?))"
+        let indexed = try db.tableExists("recording_fts")
+        if indexed && terms.allSatisfy({ $0.unicodeScalars.count >= 3 }) {
+            let match = terms
+                .map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+                .joined(separator: " AND ")
+            // -1 lets FTS pick the title when no term occurs in the body.
+            if let rows = try? Row.fetchAll(db, sql: """
+                SELECT file_id, snippet(recording_fts, -1, '«', '»', '…', 12) AS snippet
+                  FROM recording_fts
+                 WHERE recording_fts MATCH ? AND \(scope)
+                 ORDER BY bm25(recording_fts, 0.0, 10.0, 1.0), rowid
+                 LIMIT ?
+                """, arguments: [match, ids, limit]) {
+                return rows.map { SearchHit(fileID: $0["file_id"], snippet: $0["snippet"] ?? "") }
+            }
+        }
+
+        // Without an index search only spoken content, never JSON field names.
+        let source = indexed ? "recording_fts" : """
+            (SELECT rowid, file_id, title, COALESCE(summary_md, '') || char(10) ||
+                COALESCE((SELECT group_concat(json_extract(value, '$.content'), ' ')
+                            FROM json_each(CASE WHEN json_valid(transcript) THEN transcript END)
+                           WHERE type = 'object'), '') AS body
+               FROM file_content)
+            """
+        let clause = terms.map { _ in
+            "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
+        }.joined(separator: " AND ")
+        var args: [DatabaseValueConvertible] = [ids]
+        for term in terms {
+            let escaped = term.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            let like = "%\(escaped)%"
+            args.append(contentsOf: [like, like])
+        }
+        args.append(limit)
+        // Do not materialize hundreds of complete transcripts at once.
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT file_id, title, body
+              FROM \(source)
+             WHERE \(scope) AND \(clause)
+             ORDER BY rowid LIMIT ?
+            """, arguments: StatementArguments(args))
+        var hits: [SearchHit] = []
+        while let row = try rows.next() {
+            let snippet = likeSnippet(body: row["body"] ?? "", title: row["title"] ?? "", terms: terms)
+            hits.append(SearchHit(fileID: row["file_id"], snippet: snippet))
+        }
+        return hits
+    }
+
+    /// Keep the first match close to the start of a single-line result row.
+    private static func likeSnippet(body: String, title: String, terms: [String]) -> String {
+        for text in [body, title] {
+            for term in terms {
+                guard let match = text.range(of: term, options: [.caseInsensitive, .literal]) else { continue }
+                let left = text.index(match.lowerBound, offsetBy: -12, limitedBy: text.startIndex) ?? text.startIndex
+                let right = text.index(match.upperBound, offsetBy: 60, limitedBy: text.endIndex) ?? text.endIndex
+                let prefix = left == text.startIndex ? "" : "…"
+                let suffix = right == text.endIndex ? "" : "…"
+                return "\(prefix)\(text[left..<match.lowerBound])«\(text[match])»\(text[match.upperBound..<right])\(suffix)"
+            }
+        }
+        return ""
     }
 
     func savedSpeakers() -> [Speaker] {

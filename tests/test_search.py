@@ -113,3 +113,43 @@ def test_save_content_keeps_index_in_sync(tmp_path: Path) -> None:
     )
     assert storage.search_recordings("메타데이터") == []
     assert {h["file_id"] for h in storage.search_recordings("새로운")} == {"a"}
+
+
+def test_snippet_shows_title_when_body_does_not_match(tmp_path: Path) -> None:
+    storage = _seed(tmp_path)
+    assert "«에이전트»" in storage.search_recordings("에이전트")[0]["snippet"]
+    assert "«회의»" in storage.search_recordings("회의")[0]["snippet"]
+    assert "«AI»" in storage.search_recordings("ai")[0]["snippet"]
+
+
+def test_short_snippet_finds_late_literal_match_even_without_fts(tmp_path: Path) -> None:
+    storage = _seed(tmp_path)
+    storage.save_content(
+        FileContent(
+            file_id="c",
+            title="예산안",
+            transcript=[TranscriptSegment(start_time=0, end_time=1, content="앞부분 " * 100)],
+            outline=[],
+            summaries=[SummaryBlock(kind="auto_sum_note", body_md="신규 예산 5%_ 증액")],
+            keywords=[],
+            folder_ids=[],
+        ),
+        now=1,
+    )
+    for indexed in (True, False):
+        storage._fts_ok = indexed
+        (hit,) = storage.search_recordings("예산안 %_")
+        assert hit["file_id"] == "c"
+        assert "5«%_» 증액" in hit["snippet"]
+        assert len(hit["snippet"]) < 120
+        assert storage.search_recordings("start_time") == []
+
+
+def test_decomposed_query_matches_normalized_korean(tmp_path: Path) -> None:
+    import unicodedata
+
+    storage = _seed(tmp_path)
+    for query in ("회의", "에이전트", "에이전트 관리"):
+        assert storage.search_recordings(unicodedata.normalize("NFD", query)) == (
+            storage.search_recordings(query)
+        )

@@ -6,8 +6,10 @@ import SwiftUI
 struct IMETextField: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String
+    private let plain: Bool
 
-    init(_ placeholder: String, text: Binding<String>) {
+    init(_ placeholder: String, text: Binding<String>, plain: Bool = false) {
+        self.plain = plain
         self.placeholder = placeholder
         self._text = text
     }
@@ -19,7 +21,15 @@ struct IMETextField: NSViewRepresentable {
         field.placeholderString = placeholder
         field.isEditable = true
         field.isSelectable = true
-        field.bezelStyle = .roundedBezel
+        if plain {
+            field.isBezeled = false
+            field.isBordered = false
+            field.drawsBackground = false
+            field.cell?.isScrollable = true
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        } else {
+            field.bezelStyle = .roundedBezel
+        }
         field.font = .systemFont(ofSize: NSFont.systemFontSize)
         field.delegate = context.coordinator
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)

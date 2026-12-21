@@ -116,9 +116,9 @@ enum ClassifyLLMNotice {
 
 @MainActor
 final class FileStore: ObservableObject {
-    /// The full library (trash included) loaded once from SQLite. The visible
-    /// `files` list is derived from this synchronously, so folder-clicks and
-    /// search keystrokes never hit the DB or take an async hop.
+    /// The full library (trash included) loaded once from SQLite.
+    /// Filename search filters this synchronously. Content search uses the
+    /// same membership rules before querying the local index off-main.
     private var masterFiles: [Database.MasterFile] = []
     var recordingActivities: [String: [String]] {
         RecordingActivity.snapshot(dual: dualRunningIDs, metadata: metadataGeneratingIDs,
@@ -136,15 +136,22 @@ final class FileStore: ObservableObject {
     @Published var pinnedTags: [String] = []
     @Published var categoryCounts = CategoryCounts()
     @Published var cacheStatus: (total: Int, cached: Int) = (0, 0)
-    @Published var sidebar: SidebarItem = .allFiles
-    @Published var search: String = ""
-    @Published var usageStages: Set<UsageStage> = [] {
-        didSet { applyFilter(sidebar: sidebar, search: search) }
+    // didSet sees the new value, unlike a @Published sink (willSet).
+    @Published var sidebar: SidebarItem = .allFiles {
+        didSet { if sidebar != oldValue { refreshFilter() } }
     }
-    /// Search scope: filename substring (fast, local) vs. full content
-    /// (FTS5 via `plaud search`). Persisted by the UI in
-    /// @AppStorage("searchScope") and mirrored here on change.
-    @Published var contentSearchScope: Bool = false
+    @Published var search: String = "" {
+        didSet { if search != oldValue { refreshFilter() } }
+    }
+    @Published var usageStages: Set<UsageStage> = [] {
+        didSet { if usageStages != oldValue { refreshFilter() } }
+    }
+    @Published var contentSearchScope: Bool = false {
+        didSet { if contentSearchScope != oldValue { refreshFilter() } }
+    }
+    static let searchPageSize = 200
+    private var searchLimit = FileStore.searchPageSize
+    @Published private(set) var contentSearchHasMore = false
     /// FTS hit file ids in RELEVANCE order (best match first). Empty when not
     /// in content-search mode or the query is blank. Drives both the filter
     /// (which rows are visible) and the order (rank, not date).
@@ -152,8 +159,7 @@ final class FileStore: ObservableObject {
     /// file_id -> snippet (with « » around the matched span) for the matched
     /// rows. Only populated in content-search mode.
     @Published var contentSnippets: [String: String] = [:]
-    /// True while a content search subprocess is in flight (drives the field
-    /// spinner).
+    /// Includes the debounce interval and the off-main SQLite read.
     @Published var contentSearchRunning: Bool = false
     /// The query the current `contentSearchHits` correspond to — used by the
     /// empty-state copy so it shows the term that returned nothing.
@@ -396,7 +402,20 @@ final class FileStore: ObservableObject {
         }
     }
 
-    init() {
+    typealias ContentLookup = @Sendable (String, [String], Int) -> [Database.SearchHit]
+    private let lookup: ContentLookup
+
+    /// A library snapshot can be filtered without starting watchers or cloud sync.
+    init(masterFiles: [Database.MasterFile], lookup: @escaping ContentLookup) {
+        self.masterFiles = masterFiles
+        self.lookup = lookup
+        applyFilter()
+    }
+
+    convenience init() {
+        self.init(masterFiles: []) { query, ids, limit in
+            Database.shared.searchContent(query, fileIDs: ids, limit: limit)
+        }
         DatabaseWatcher.shared.start()
         reload()
 
@@ -412,36 +431,6 @@ final class FileStore: ObservableObject {
             .sink { [weak self] _ in
                 self?.templatesMayHaveChanged()
                 Task { @MainActor in await self?.sync(showError: false) }
-            }
-            .store(in: &cancellables)
-
-        // Folder selection and search filter the already-loaded master list
-        // synchronously — no DB hop, no async frame. A `@Published` sink fires
-        // during `willSet`, so `self.sidebar`/`self.search` still hold the OLD
-        // value here; we must use the value the publisher emits.
-        $sidebar
-            .sink { [weak self] newSidebar in
-                self?.applyFilter(sidebar: newSidebar, search: self?.search ?? "")
-            }
-            .store(in: &cancellables)
-
-        $search
-            .removeDuplicates()
-            .sink { [weak self] newSearch in
-                guard let self else { return }
-                self.applyFilter(sidebar: self.sidebar, search: newSearch)
-                self.onSearchInputsChanged(search: newSearch, scope: self.contentSearchScope)
-            }
-            .store(in: &cancellables)
-
-        // Flipping the scope toggle re-runs (or tears down) content search and
-        // re-derives the visible list.
-        $contentSearchScope
-            .removeDuplicates()
-            .sink { [weak self] newScope in
-                guard let self else { return }
-                self.onSearchInputsChanged(search: self.search, scope: newScope)
-                self.applyFilter(sidebar: self.sidebar, search: self.search, contentScope: newScope)
             }
             .store(in: &cancellables)
 
@@ -558,8 +547,7 @@ final class FileStore: ObservableObject {
                 if strongSelf.cacheStatus != cacheStatus { strongSelf.cacheStatus = cacheStatus }
                 // Re-derive the visible list against the freshly-loaded master
                 // set using the *current* sidebar/search.
-                strongSelf.applyFilter(sidebar: strongSelf.sidebar,
-                                       search: strongSelf.search)
+                strongSelf.refreshFilter(resetLimit: false)
                 strongSelf.libraryLoaded = true
                 if let link = strongSelf.pendingDeepLink {
                     strongSelf.pendingDeepLink = nil
@@ -585,7 +573,7 @@ final class FileStore: ObservableObject {
     /// set. Reproduces the four sidebar cases exactly as `Database.files(for:)`
     /// did in SQL, plus a case-insensitive filename `contains(search)`.
     /// Runs synchronously on the main actor — no DB hop, same render pass.
-    func applyFilter(sidebar: SidebarItem, search: String, contentScope: Bool? = nil) {
+    private func applyFilter() {
         let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let needle = trimmed.lowercased()
 
@@ -593,8 +581,13 @@ final class FileStore: ObservableObject {
         // query, the visible set + ORDER come from the FTS hit list (relevance
         // ranked) — NOT the filename substring + date sort. The sidebar
         // selection still narrows the result (search-within-selection).
-        let contentMode = (contentScope ?? contentSearchScope) && !trimmed.isEmpty
+        let contentMode = contentSearchScope && !trimmed.isEmpty
         if contentMode {
+            // Never leave another query's rows actionable during debounce.
+            guard trimmed == contentSearchQuery else {
+                if !files.isEmpty { files = [] }
+                return
+            }
             // Order by FTS relevance (hit order), narrowing within the current
             // sidebar selection. Files not in the local master set (uncached /
             // unindexed) are skipped — they can't be shown.
@@ -655,68 +648,60 @@ final class FileStore: ObservableObject {
         }
     }
 
-    /// React to a change in the search text OR the scope toggle. Filename mode
-    /// (or an empty query) tears down any content-search state and restores the
-    /// normal list immediately. Content mode debounces, then runs `plaud
-    /// search` off-main with a generation guard so stale responses are dropped.
-    private func onSearchInputsChanged(search: String, scope: Bool) {
-        contentSearchDebounce?.cancel()
-        let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+    func showMoreSearchResults() {
+        guard contentSearchHasMore, !contentSearchRunning else { return }
+        searchLimit += Self.searchPageSize
+        refreshFilter(resetLimit: false)
+    }
 
-        guard scope, !trimmed.isEmpty else {
-            // Filename mode or empty query: drop content state and re-derive.
-            contentSearchGeneration &+= 1  // invalidate any in-flight query
-            if !contentSearchHits.isEmpty || !contentSnippets.isEmpty
-                || contentSearchRunning || !contentSearchQuery.isEmpty {
+    /// A filter change invalidates the SQL scope just like a new keystroke.
+    /// Keep expanded pages across DB refreshes, but not across new searches.
+    private func refreshFilter(resetLimit: Bool = true) {
+        contentSearchDebounce?.cancel()
+        contentSearchGeneration &+= 1
+        if resetLimit { searchLimit = Self.searchPageSize }
+        let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard contentSearchScope, !trimmed.isEmpty else {
+            if contentSearchRunning || !contentSearchQuery.isEmpty {
                 contentSearchHits = []
                 contentSnippets = [:]
                 contentSearchQuery = ""
                 contentSearchRunning = false
+                contentSearchHasMore = false
             }
-            applyFilter(sidebar: sidebar, search: search, contentScope: scope)
+            applyFilter()
             return
         }
 
         contentSearchRunning = true
-        contentSearchGeneration &+= 1
+        applyFilter()
         let generation = contentSearchGeneration
         contentSearchDebounce = Task { [weak self] in
-            // 80ms is enough to collapse a fast typist's keystrokes now that
-            // the query is a local FTS read (~2ms) rather than a `uv run`
-            // subprocess (~300ms) — it used to need 250ms just to amortize
-            // Python startup.
             try? await Task.sleep(nanoseconds: 80_000_000)
-            if Task.isCancelled { return }
+            guard !Task.isCancelled else { return }
             await self?.runContentSearch(query: trimmed, generation: generation)
         }
     }
 
-    /// Run the full-content search against local SQLite (FTS5 trigram, with
-    /// a LIKE fallback for short terms) and — if this is still the newest
-    /// query — publish the ranked hits.
-    ///
-    /// This used to shell out to `plaud search --json`. Same SQL, same
-    /// ranking, minus a process spawn, a `uv` lock resolution, and a Python
-    /// interpreter boot on every query.
     private func runContentSearch(query: String, generation: UInt64) async {
-        let hits = await Task.detached(priority: .userInitiated) {
-            Database.shared.searchContent(query)
+        let ids = masterFiles.compactMap { item in
+            matchesSidebar(item.file, folderIDs: item.folderIDs, sidebar: sidebar,
+                           searching: true) ? item.id : nil
+        }
+        let limit = searchLimit
+        let hits = await Task.detached(priority: .userInitiated) { [lookup] in
+            lookup(query, ids, limit + 1)
         }.value
-        // Drop stale responses: a newer keystroke/scope-change superseded us.
         guard generation == contentSearchGeneration else { return }
 
-        var ids: [String] = []
-        var snippets: [String: String] = [:]
-        for hit in hits where !hit.fileID.isEmpty {
-            ids.append(hit.fileID)
-            if !hit.snippet.isEmpty { snippets[hit.fileID] = hit.snippet }
-        }
-
-        contentSearchHits = ids
-        contentSnippets = snippets
+        let page = hits.prefix(limit)
+        contentSearchHasMore = hits.count > limit
+        contentSearchHits = page.map(\.fileID)
+        contentSnippets = Dictionary(page.map { ($0.fileID, $0.snippet) },
+                                     uniquingKeysWith: { first, _ in first })
         contentSearchQuery = query
         contentSearchRunning = false
-        applyFilter(sidebar: sidebar, search: search)
+        applyFilter()
     }
 
     func sync(showError: Bool = true) async {
@@ -1434,7 +1419,7 @@ final class FileStore: ObservableObject {
               masterFiles[idx].file.seenAt == nil else { return }
         guard Database.shared.markSeen(fileID: fileID) == nil else { return }
         masterFiles[idx].file.seenAt = Int64(Date().timeIntervalSince1970)
-        applyFilter(sidebar: sidebar, search: search)
+        applyFilter()
         markReadOnPlaud(fileID)
     }
 
@@ -1454,7 +1439,8 @@ final class FileStore: ObservableObject {
            !ArchiveVisibility.isArchived(masterFiles[idx].file.usageStatus) {
             categoryCounts.starred = max(0, categoryCounts.starred + (newValue ? 1 : -1))
         }
-        applyFilter(sidebar: sidebar, search: search)
+        if sidebar == .starred { refreshFilter(resetLimit: false) }
+        else { applyFilter() }
     }
 
     func plaudWebURL(_ fileID: String) -> URL? {

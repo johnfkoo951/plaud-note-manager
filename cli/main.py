@@ -2313,7 +2313,7 @@ def search_cmd(
         name = (row["filename"] if row else None) or h["file_id"]
         console.print(f"[bold]{name}[/bold]  [dim]{h['file_id']}[/dim]")
         if h["snippet"]:
-            console.print(f"  {h['snippet']}")
+            console.print(f"  {h['snippet']}", markup=False, emoji=False)
 
 
 @safe_command(name="search-reindex")

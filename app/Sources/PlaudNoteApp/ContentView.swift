@@ -1949,10 +1949,8 @@ private struct FileListView: View {
                 .fixedSize()
                 .help("검색 범위: 파일명 또는 전체 내용")
 
-                TextField(searchScopeContent ? "전체 내용 검색" : "파일명 검색",
-                          text: $store.search)
-                    .textFieldStyle(.plain)
-                    .font(AppUI.bodyFont)
+                IMETextField(searchScopeContent ? "전체 내용 검색" : "파일명 검색",
+                             text: $store.search, plain: true)
                     .frame(maxWidth: .infinity)
 
                 if store.contentSearchRunning {
@@ -1998,6 +1996,24 @@ private struct FileListView: View {
             }
 
             usageFilter
+
+            if searchScopeContent && !trimmedQuery.isEmpty
+                && store.contentSearchQuery == trimmedQuery && !store.files.isEmpty {
+                HStack {
+                    Text("로컬 검색 · \(store.files.count)건 표시")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if store.contentSearchHasMore {
+                        Button("더 보기") { store.showMoreSearchResults() }
+                            .buttonStyle(.link)
+                            .disabled(store.contentSearchRunning)
+                            .help("현재 범위에서 최대 \(FileStore.searchPageSize)건을 더 표시합니다.")
+                    }
+                }
+                .font(AppUI.metaFont)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
 
             if store.libraryMode == .calendar {
                 RecordingCalendarView(
@@ -2153,7 +2169,7 @@ private struct FileListView: View {
             }
             .listStyle(.plain)
             .overlay {
-                if store.files.isEmpty && !store.usageStages.isEmpty {
+                if store.files.isEmpty && !store.usageStages.isEmpty && !store.contentSearchRunning {
                     VStack(spacing: 10) {
                         Text("선택한 사용 단계에 해당하는 녹음이 없습니다.")
                             .multilineTextAlignment(.center)
