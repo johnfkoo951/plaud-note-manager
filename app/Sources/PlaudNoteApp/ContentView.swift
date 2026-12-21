@@ -1937,6 +1937,11 @@ private struct FileListView: View {
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
+                    Divider()
+                    Toggle("확정 용어집으로 확장", isOn: $store.useSearchGlossary)
+                    Button("용어집 다시 읽기") { Task { await store.refreshSearchGlossary() } }
+                    Button("로컬 의미 색인 갱신") { Task { await store.updateSemanticIndex() } }
+                        .disabled(store.semanticIndexing)
                 } label: {
                     Image(systemName: searchScopeContent
                           ? "doc.text.magnifyingglass" : "magnifyingglass")
@@ -1958,6 +1963,16 @@ private struct FileListView: View {
                     ProgressView()
                         .controlSize(.small)
                         .frame(width: 14, height: 14)
+                }
+
+                if searchScopeContent {
+                    Button(store.semanticActive ? "일반 검색" : "의미 검색") {
+                        store.toggleSemanticSearch()
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(trimmedQuery.isEmpty || (store.semanticActive && store.contentSearchRunning))
+                    .help("로컬 임베딩으로 표현이 다른 후보까지 찾습니다. 검색어를 바꾸면 일반 검색으로 돌아갑니다.")
                 }
 
                 // Row density picker — the lifecycle badge keeps its own line.
@@ -1997,6 +2012,7 @@ private struct FileListView: View {
             }
 
             usageFilter
+            searchDetails
 
             if !searchScopeContent && store.showingFilenameSuggestions {
                 Text("일치하는 파일명 없음 · 한 글자 다른 후보 \(store.files.count)건")
@@ -2005,7 +2021,7 @@ private struct FileListView: View {
             if searchScopeContent && !trimmedQuery.isEmpty
                 && store.contentSearchQuery == trimmedQuery && !store.files.isEmpty {
                 HStack {
-                    Text("로컬 검색 · \(store.files.count)건 표시")
+                    Text("\(store.semanticActive ? "의미 + 키워드" : "로컬 검색") · \(store.files.count)건 표시")
                         .foregroundStyle(.secondary)
                     Spacer()
                     if store.contentSearchHasMore {
@@ -2236,6 +2252,25 @@ private struct FileListView: View {
         .onChange(of: store.selectedID) { _, _ in
             store.lastClassifyApply = nil
         }
+    }
+
+    private var searchDetails: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !store.searchExpansions.isEmpty {
+                let values = store.searchExpansions.joined(separator: " · ")
+                Text("용어집 확장: \(values)").lineLimit(2).help(values)
+            }
+            if let notice = store.searchNotice { Text(notice) }
+            if store.semanticIndexing {
+                HStack {
+                    ProgressView().controlSize(.mini)
+                    Text("로컬 의미 색인 갱신 중 · 일반 검색은 계속 사용할 수 있습니다.")
+                }
+            } else if let notice = store.indexNotice { Text(notice) }
+        }
+        .font(AppUI.metaFont).foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
     }
 
     private var usageFilter: some View {
@@ -2689,7 +2724,7 @@ private struct FileRow: View {
             }
             metaLine
             if let match {
-                snippetLine("\(match.tier.label) · \(match.snippet)")
+                snippetLine("\(match.label) · \(match.snippet)")
             }
         }
         .padding(.horizontal, AppUI.spacingM)
@@ -3824,7 +3859,7 @@ private struct DetailView: View {
                 Label(player == nil ? "Load audio" : "Reload",
                       systemImage: "waveform.circle")
             }
-            if store.contentSearchScope, store.contentMatches[file.id] != nil,
+            if store.contentSearchScope, let hit = store.contentMatches[file.id],
                store.contentSearchQuery == store.search.trimmingCharacters(in: .whitespacesAndNewlines),
                let content = store.content {
                 Button { showingPassages = true } label: {
@@ -3833,6 +3868,7 @@ private struct DetailView: View {
                 .help("검색어가 나온 Plaud 원문과 앞뒤 발화 확인 · 인용 복사")
                 .popover(isPresented: $showingPassages) {
                     PassageBrowser(lines: content.utterances, query: store.contentSearchQuery,
+                                   expanded: store.searchExpansions, hit: hit,
                                    fileID: file.id, title: file.filename ?? content.title ?? file.id,
                                    player: player, copy: store.copyToClipboard)
                         .id(file.id + store.contentSearchQuery)
@@ -6474,6 +6510,8 @@ struct AudioPlayerView: NSViewRepresentable {
 private struct PassageBrowser: View {
     let lines: [RecordingUtterance]
     let query: String
+    let expanded: [String]
+    let hit: Database.SearchHit
     let fileID: String
     let title: String
     let player: AVPlayer?
@@ -6490,7 +6528,7 @@ private struct PassageBrowser: View {
                 let index = passage.range.lowerBound
                 let line = lines[index]
                 HStack {
-                    Text("일치 구간 \(cursor + 1) / \(hits.count)").monospacedDigit()
+                    Text("\(passage.range == hit.semanticRange ? "의미 후보" : "일치 구간") \(cursor + 1) / \(hits.count)").monospacedDigit()
                     Spacer()
                     Button("이전") { cursor -= 1 }.disabled(cursor == 0)
                     Button("다음") { cursor += 1 }.disabled(cursor + 1 == hits.count)
@@ -6529,7 +6567,7 @@ private struct PassageBrowser: View {
             } else if hits == nil {
                 ProgressView().controlSize(.small)
             } else {
-                Text("전사에서 일치하는 발화를 찾지 못했습니다. 제목이나 Plaud 요약도 확인하세요.")
+                Text(hit.semanticKind == "summary" ? "의미 후보의 출처는 Plaud 요약입니다. 직접 인용하기 전에 전사를 확인하세요." : "전사에서 일치하는 발화를 찾지 못했습니다. 제목이나 Plaud 요약도 확인하세요.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -6537,11 +6575,13 @@ private struct PassageBrowser: View {
         .onChange(of: cursor) { _, _ in copied = false }
         .task(id: lines) {
             hits = nil
-            let result = await Task.detached(priority: .userInitiated) { [lines, query] in
-                RecordingUtterance.matches(in: lines, query: RecordingQuery(query))
+            let result = await Task.detached(priority: .userInitiated) { [lines, query, expanded, hit] in
+                RecordingUtterance.matches(in: lines, query: RecordingQuery(query),
+                                            expanded: expanded, semantic: hit.semanticRange)
             }.value
             guard !Task.isCancelled else { return }
-            cursor = result.indices.max { result[$0].coverage < result[$1].coverage } ?? 0
+            let literal = result.indices.max { result[$0].coverage < result[$1].coverage } ?? 0
+            cursor = hit.tier == .semantic ? (result.firstIndex { $0.range == hit.semanticRange } ?? literal) : literal
             hits = result
         }
     }

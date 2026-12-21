@@ -190,3 +190,38 @@ extension ContentSearchTests {
         XCTAssertTrue(RecordingUtterance.matches(in: lines, query: RecordingQuery("제목에만")).isEmpty)
     }
 }
+
+extension ContentSearchTests {
+    func testGlossaryFollowsDirectFilenamesWithoutSofteningQuotes() {
+        let files = ["별빛 논의", "Starlight 회의", "벌빛 회의", "별빛 회의"].map {
+            PlaudFileVM(row: Row(["id": $0, "filename": $0]))
+        }
+        let aliases = ["별빛": ["Starlight", "벌빛"], "moon light": ["달빛"]]
+        func results(_ q: String) -> [String] {
+            RecordingQuery(q, aliases: aliases).filenames(in: files).files.map(\.id)
+        }
+        XCTAssertEqual(results("별빛 회의"), ["별빛 회의", "Starlight 회의", "벌빛 회의"])
+        XCTAssertEqual(results(#""별빛" 회의"#), ["별빛 회의"])
+        XCTAssertEqual(results("별빛 회의 -벌빛"), ["별빛 회의", "Starlight 회의"])
+        XCTAssertEqual(RecordingQuery("Moon Light", aliases: aliases).expanded, ["달빛"])
+        XCTAssertEqual(RecordingQuery("주제 Moon Light 회의", aliases: aliases).expanded, ["달빛"])
+    }
+
+    func testSemanticBridgeDecodesAndRecoversPassageWithoutKeyword() throws {
+        let raw = #"{"hits":[{"file_id":"a","snippet":"대금","match":"semantic","kind":"transcript","first":1,"last":2},{"file_id":"b","match":"semantic","kind":"summary","snippet":"요약"}],"expanded":["반환"],"total":10,"indexed":9}"#
+        let result = try XCTUnwrap(PlaudJSON.decode(SearchResponse.self, from: raw))
+        XCTAssertTrue(result.notice?.contains("9/10") == true)
+        let first = result.hits[0].native
+        XCTAssertEqual(first.tier, .semantic)
+        XCTAssertEqual(first.semanticRange, 1...2)
+        XCTAssertNil(result.hits[1].native.semanticRange)
+        let lines = ["시작", "대금을", "돌려주었습니다"].map {
+            RecordingUtterance(start_time: 300, content: $0, speaker: nil)
+        }
+        let query = RecordingQuery("환불")
+        let passages = RecordingUtterance.matches(in: lines, query: query, semantic: first.semanticRange)
+        XCTAssertEqual(passages.map(\.range), [1...2])
+        XCTAssertEqual(RecordingUtterance.matches(in: lines, query: query, expanded: ["대금"]).map(\.range), [1...1])
+        XCTAssertTrue(RecordingUtterance.matches(in: lines, query: query, semantic: 0...9).isEmpty)
+    }
+}

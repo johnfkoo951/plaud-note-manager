@@ -2288,22 +2288,83 @@ def search_cmd(
     query: str = typer.Argument(..., help='All terms must match. Use "exact phrase" and -exclude.'),
     limit: int = typer.Option(50, "--limit", min=1),
     json_out: bool = typer.Option(False, "--json"),
+    semantic: bool = typer.Option(False, "--semantic", help="Also rank local embedding matches."),
+    literal: bool = typer.Option(
+        False, "--no-glossary", help="Disable confirmed glossary expansion."
+    ),
 ) -> None:
-    """Full-content search across cached recordings (FTS5, Korean substring OK)."""
-    hits = Storage().search_recordings(query, limit=limit)
+    """Search the local cache. No cloud calls, including in semantic mode."""
+    from core.recording_search import search
+
+    result = search(Storage(), query, limit=limit, expand=not literal, semantic=semantic)
     if json_out:
-        _emit_json({"query": query, "count": len(hits), "hits": hits})
+        _emit_json(result)
         return
-    if not hits:
+    if result["expanded"]:
+        console.print("Glossary: " + ", ".join(result["expanded"]), markup=False)
+    if "warning" in result:
+        console.print(result["warning"], style="yellow", markup=False)
+    if "indexed" in result:
+        console.print(
+            f"Semantic index: {result['indexed']}/{result['total']} (refresh: search-index)"
+        )
+    if not result["hits"]:
         console.print(f"[yellow]no matches[/yellow] for {escape(repr(query))}")
-        return
-    for h in hits:
+    for h in result["hits"]:
         name = h["filename"] or h["file_id"]
         console.print(
             f"[bold]{escape(name)}[/bold]  [dim]{escape(h['file_id'])} · {h['match']}[/dim]"
         )
         if h["snippet"]:
             console.print(f"  {h['snippet']}", markup=False, emoji=False)
+
+
+@safe_command(name="search-index")
+def search_index(json_out: bool = typer.Option(False, "--json")) -> None:
+    """Build or refresh offline speech and summary embeddings; resume unchanged rows."""
+    from core.recording_search import SemanticError, vectors
+
+    try:
+        result = vectors(Storage(), action="index")
+    except SemanticError as exc:
+        if json_out:
+            _emit_json({"warning": str(exc)})
+        else:
+            Console(stderr=True).print(str(exc), markup=False)
+        raise typer.Exit(1) from None
+    if json_out:
+        _emit_json(result)
+    else:
+        console.print(
+            f"{result['total']} recordings · {result['chunks']} chunks · {result['indexed']} updated · {result['removed']} removed"
+        )
+
+
+@safe_command(name="search-app", hidden=True)
+def search_app() -> None:
+    """Native bridge: never put personal search text or lists of IDs in argv."""
+    from core.recording_search import search
+
+    req = json.load(sys.stdin)
+    if not isinstance(req.get("ids"), list) or not all(isinstance(i, str) for i in req["ids"]):
+        raise typer.BadParameter("expected scoped IDs")
+    _emit_json(
+        search(
+            Storage(),
+            req["query"],
+            limit=req["limit"],
+            ids=req["ids"],
+            semantic=req["semantic"],
+            expand=req.get("expand", True),
+        )
+    )
+
+
+@safe_command(name="search-glossary", hidden=True)
+def search_glossary() -> None:
+    from core.recording_search import dictionary
+
+    _emit_json(dictionary())
 
 
 @safe_command(name="search-reindex")

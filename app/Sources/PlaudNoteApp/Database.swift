@@ -1300,7 +1300,7 @@ final class Database: @unchecked Sendable {
     }
 
     enum MatchTier: Int {
-        case exactTitle, titlePhrase, title, mixed, body
+        case exactTitle, titlePhrase, title, mixed, body, glossary, semantic
         var label: String {
             switch self {
             case .exactTitle: return "제목 일치"
@@ -1308,6 +1308,8 @@ final class Database: @unchecked Sendable {
             case .title: return "제목"
             case .mixed: return "제목+본문"
             case .body: return "본문"
+            case .glossary: return "용어집"
+            case .semantic: return "의미 후보"
             }
         }
     }
@@ -1316,6 +1318,14 @@ final class Database: @unchecked Sendable {
         let fileID: String
         let snippet: String
         var tier: MatchTier = .body
+        var semanticRange: ClosedRange<Int>? = nil
+        var semanticKind: String? = nil
+        var label: String {
+            if tier == .semantic {
+                return semanticKind == "summary" ? "의미 · 요약" : (semanticKind == "title" ? "의미 · 제목" : "의미 · 발화")
+            }
+            return tier.label
+        }
     }
 
     func searchContent(_ query: String, fileIDs: [String], limit: Int) -> [SearchHit] {

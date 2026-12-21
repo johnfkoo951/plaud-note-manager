@@ -230,3 +230,110 @@ def test_cli_reports_match_and_current_filename_in_one_read(tmp_path, monkeypatc
         assert hit["filename"] == "[회의] 새 제목"
         assert hit["match"] == "title_phrase"
         assert f"«{term}»" in hit["snippet"]
+
+
+def test_confirmed_glossary_expands_without_review_queue_or_alias_collisions(monkeypatch):
+    from core import glossary, recording_search
+
+    note = """- **별빛** — 용어 · 호칭: 스타라이트, 빛, 공통 · 오류: 벌빛
+- **달빛** — 용어 · 호칭: 공통, Moon Light
+## 검토 대기 (자동 수집)
+- **미확정** — 용어 · 호칭: 대기중
+"""
+    monkeypatch.setattr(glossary, "read_glossary", lambda: note)
+    aliases = recording_search.dictionary()
+    assert aliases["별빛"] == ["스타라이트", "벌빛"]
+    assert aliases["벌빛"] == ["별빛", "스타라이트"]
+    assert aliases["moon light"] == ["달빛"]
+    assert not {"공통", "빛", "미확정", "대기중"}.intersection(aliases)
+    assert recording_search.Query.parse("Moon Light", aliases).expanded == ["달빛"]
+    assert recording_search.Query.parse("주제 Moon Light 회의", aliases).groups == [
+        ["주제"],
+        ["Moon Light", "달빛"],
+        ["회의"],
+    ]
+    assert recording_search.Query.parse('"별빛" -벌빛', aliases).expanded == []
+    monkeypatch.setattr(
+        glossary, "read_glossary", lambda: glossary.AUTO_MARKER + "\n- **제안** — 용어 · 호칭: 거절"
+    )
+    assert recording_search.dictionary() == {}
+
+
+def test_scoped_glossary_search_preserves_literal_priority_and_and_filters(tmp_path, monkeypatch):
+    from core import recording_search as rs
+
+    storage = _seed(tmp_path)
+    monkeypatch.setattr(rs, "dictionary", lambda: {"jazz": ["메타데이터", "%_"], "재즈": ["Jazz"]})
+    for fts in (True, False):
+        storage._fts_ok = fts
+
+        def search(text, **kw):
+            return rs.search(storage, text, limit=20, **kw)["hits"]
+
+        assert [h["file_id"] for h in search("Jazz")] == ["b", "a"]
+        assert search("Jazz", ids=["a"])[0]["match"] == "glossary"
+        assert "«메타데이터»" in search("Jazz 회의")[0]["snippet"]
+        assert not search("Jazz -회의", ids=["a"])
+        assert not search("Jazz", ids=[])
+        assert not search('"Jazz"', ids=["a"])
+        assert not search("재즈", expand=False)
+        assert search("재즈")[0]["file_id"] == "b"
+
+
+def test_semantic_fusion_respects_quoted_and_negative_terms_and_falls_back(tmp_path, monkeypatch):
+    from core import recording_search as rs
+
+    storage = _seed(tmp_path)
+
+    def vectors(storage, **opts):
+        assert opts["required"] == ["회의"] and opts["excluded"] == ["초안"]
+        assert opts["ids"] == ["a"]
+        assert opts["query"] == "교육 회의"
+        return dict(
+            indexed=1,
+            total=1,
+            hits=[
+                dict(file_id="a", match="semantic", first=0, last=1, kind="transcript", score=0.7)
+            ],
+        )
+
+    monkeypatch.setattr(rs, "vectors", vectors)
+    result = rs.search(storage, '교육 "회의" -초안', limit=1, ids=["a"], semantic=True)
+    assert result["hits"][0]["first"] == 0
+    assert result["count"] == 1
+
+    def unavailable(*args, **kwargs):
+        raise rs.SemanticError("model offline")
+
+    monkeypatch.setattr(rs, "vectors", unavailable)
+    out = rs.search(storage, "에이전트", limit=1, semantic=True)
+    assert out["hits"][0]["file_id"] == "a"
+    assert out["warning"] == "model offline"
+    assert rs.search(storage, "-초안", limit=1, semantic=True)["count"] == 0
+
+
+def test_rank_fusion_deduplicates_preserves_title_and_evidence():
+    from core.recording_search import fuse
+
+    lexical = [
+        dict(file_id="a", match="exact_title"),
+        dict(file_id="b", match="body"),
+        dict(file_id="c", match="body"),
+    ]
+    semantic = [
+        dict(file_id=x, match="semantic", first=2, last=4, kind="transcript", score=0.7)
+        for x in ["c", "d"]
+    ]
+    hits = fuse(lexical, semantic, 4)
+    assert [h["file_id"] for h in hits] == ["a", "c", "b", "d"]
+    assert hits[1]["first"] == 2 and hits[1]["match"] == "body"
+
+
+def test_search_only_synonyms_never_become_cloud_hotwords(monkeypatch):
+    from core import glossary, hotwords, recording_search
+
+    note = "- **수강료** — 용어 · 동의어: 강의료, 교육비 · 별칭: 등록비"
+    monkeypatch.setattr(glossary, "read_glossary", lambda: note)
+    assert recording_search.dictionary()["수강료"] == ["강의료", "교육비", "등록비"]
+    (entry,) = hotwords.parse_confirmed_entries(note)
+    assert [x.word for x in hotwords.hotword_candidates(entry)] == ["수강료"]

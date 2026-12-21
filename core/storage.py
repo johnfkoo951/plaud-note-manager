@@ -6,13 +6,13 @@ import json
 import re
 import sqlite3
 import time
-import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from .config import PROJECT_ROOT
 from .models import FileContent, FileStatus, Folder, PlaudFile
+from .recording_search import Query
 from .tags import normalize_tags
 
 DEFAULT_DB = PROJECT_ROOT / "data" / "plaud.db"
@@ -226,38 +226,45 @@ class Storage:
 
     def search_recordings(self, query: str, *, limit: int = 200) -> list[dict]:
         """Search cached recordings. Terms are ANDed, quotes group phrases, '-' excludes."""
-        terms, excluded = [], []
-        for match in re.finditer(
-            r'(?:^|\s)(-?)(?:"([^"]*)"?|(\S+))', unicodedata.normalize("NFC", query)
-        ):
-            term = (match[2] or match[3] or "").strip()
-            if term:
-                (excluded if match[1] else terms).append(term)
-        if not terms or limit <= 0:
+        return self.search_parsed(Query.parse(query), limit=limit)
+
+    def search_parsed(
+        self, query: Query, *, limit: int, ids: list[str] | None = None
+    ) -> list[dict]:
+        if not query.terms or limit <= 0 or ids == []:
             return []
         with self._connect() as conn:
-            indexed = [t for t in terms if len(t) >= 3]
-            if self._fts_ok and indexed:
+            indexed = [t for t in query.terms if len(t) >= 3] if self._fts_ok else []
+            hits = None
+            if indexed:
                 try:
-                    return self._search_hits(conn, terms, excluded, indexed, limit)
+                    hits = self._search_hits(conn, query, indexed, limit, ids)
                 except sqlite3.OperationalError:
-                    # An unavailable MATCH is different from a valid zero-hit search.
                     pass
-            return self._search_like(conn, terms, excluded, limit)
+            if hits is None:
+                hits = self._search_like(conn, query, limit, ids)
+            # Literal matches always precede glossary-only matches. Each
+            # alternative is bound as text, never interpolated into FTS syntax.
+            if query.expanded and len(hits) < limit:
+                seen = {hit["file_id"] for hit in hits}
+                extra = self._search_hits(conn, query, [], limit, ids, expand=True)
+                hits.extend(hit for hit in extra if hit["file_id"] not in seen)
+            return hits[:limit]
 
-    def _search_like(
-        self, conn: sqlite3.Connection, terms: list[str], excluded: list[str], limit: int
-    ) -> list[dict]:
-        return self._search_hits(conn, terms, excluded, [], limit)
+    def _search_like(self, conn, query, limit, ids):
+        return self._search_hits(conn, query, [], limit, ids)
 
     def _search_hits(
         self,
         conn: sqlite3.Connection,
-        terms: list[str],
-        excluded: list[str],
+        query: Query,
         indexed: list[str],
         limit: int,
+        ids: list[str] | None,
+        *,
+        expand: bool = False,
     ) -> list[dict]:
+        terms, excluded = query.terms, query.excluded
         # Same field tiers as Database.searchContent. Rank *before* LIMIT, even
         # for two-syllable words where a trigram index has no useful tokens.
         phrase = " ".join(terms)
@@ -269,16 +276,20 @@ class Storage:
                         WHEN {" OR ".join(in_title)} THEN 3 ELSE 4 END"""
         params = [phrase, phrase, *terms, *terms]
         filters = []
+        if ids is not None:
+            filters.append("file_id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(ids))
         if indexed:
             filters.append("recording_fts MATCH ?")
             params.append(" AND ".join('"' + t.replace('"', '""') + '"' for t in indexed))
-        remaining = [t for t in terms if t not in indexed]
-        for t in remaining + excluded:
+        remaining = query.groups if expand else [[t] for t in terms if t not in indexed]
+        clause = "(COALESCE(title, '') LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
+        for group in remaining:
+            filters.append("(" + " OR ".join([clause] * len(group)) + ")")
+        filters.extend(["NOT " + clause] * len(excluded))
+        for t in [word for group in remaining for word in group] + excluded:
             escaped = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             params.extend([f"%{escaped}%"] * 2)
-        clause = "(COALESCE(title, '') LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
-        filters.extend([clause] * len(remaining))
-        filters.extend(["NOT " + clause] * len(excluded))
         params.append(limit)
         source = "recording_fts"
         if not self._fts_ok:
@@ -305,18 +316,21 @@ class Storage:
                   SELECT {fields}, tier, f.filename FROM page {join}
                   LEFT JOIN files AS f ON f.id = file_id ORDER BY tier, score, rid"""
         hits = []
+        preview_terms = query.expanded + terms if expand else terms
         for row in conn.execute(sql, params):
             snippet = (
                 row["snippet"]
                 if use_snippet
-                else self._like_snippet(row["body"], row["title"], terms)
+                else self._like_snippet(row["body"], row["title"], preview_terms)
             )
             hits.append(
                 {
                     "file_id": row["file_id"],
                     "filename": row["filename"],
                     "snippet": snippet or "",
-                    "match": ("exact_title", "title_phrase", "title", "mixed", "body")[row["tier"]],
+                    "match": "glossary"
+                    if expand
+                    else ("exact_title", "title_phrase", "title", "mixed", "body")[row["tier"]],
                 }
             )
         return hits

@@ -141,14 +141,25 @@ final class FileStore: ObservableObject {
         didSet { if sidebar != oldValue { refreshFilter() } }
     }
     @Published var search: String = "" {
-        didSet { if search != oldValue { refreshFilter() } }
+        didSet { if search != oldValue { semanticActive = false; refreshFilter() } }
     }
     @Published var usageStages: Set<UsageStage> = [] {
         didSet { if usageStages != oldValue { refreshFilter() } }
     }
     @Published var contentSearchScope: Bool = false {
-        didSet { if contentSearchScope != oldValue { refreshFilter() } }
+        didSet { if contentSearchScope != oldValue { semanticActive = false; refreshFilter() } }
     }
+    @Published var useSearchGlossary = true {
+        didSet { if oldValue != useSearchGlossary { refreshFilter() } }
+    }
+    @Published private(set) var semanticActive = false
+    @Published private(set) var semanticIndexing = false
+    @Published private(set) var searchNotice: String?
+    @Published private(set) var indexNotice: String?
+    @Published private(set) var searchExpansions: [String] = []
+    private var synonyms: [String: [String]] = [:]
+    private var glossaryGeneration = 0
+    private var activeGlossary: [String: [String]] { useSearchGlossary ? synonyms : [:] }
     static let searchPageSize = 200
     private var searchLimit = FileStore.searchPageSize
     @Published private(set) var contentSearchHasMore = false
@@ -419,6 +430,7 @@ final class FileStore: ObservableObject {
         }
         DatabaseWatcher.shared.start()
         reload()
+        Task { await refreshSearchGlossary() }
 
         // Debounce DB-change ticks so a burst of rapid CLI writes (sync,
         // relabel, classify…) coalesces into a single reload instead of one
@@ -431,6 +443,7 @@ final class FileStore: ObservableObject {
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 self?.templatesMayHaveChanged()
+                Task { @MainActor in await self?.refreshSearchGlossary() }
                 Task { @MainActor in await self?.sync(showError: false) }
             }
             .store(in: &cancellables)
@@ -548,7 +561,9 @@ final class FileStore: ObservableObject {
                 if strongSelf.cacheStatus != cacheStatus { strongSelf.cacheStatus = cacheStatus }
                 // Re-derive the visible list against the freshly-loaded master
                 // set using the *current* sidebar/search.
-                strongSelf.refreshFilter(resetLimit: false)
+                // A sync tick must not reload a model or interrupt an explicit search.
+                if strongSelf.semanticActive { strongSelf.applyFilter() }
+                else { strongSelf.refreshFilter(resetLimit: false) }
                 strongSelf.libraryLoaded = true
                 if let link = strongSelf.pendingDeepLink {
                     strongSelf.pendingDeepLink = nil
@@ -607,7 +622,7 @@ final class FileStore: ObservableObject {
                            searching: !trimmed.isEmpty) ? item.file : nil
         }
         let result = trimmed.isEmpty ? (files: scoped, suggested: false)
-            : RecordingQuery(trimmed).filenames(in: scoped)
+            : RecordingQuery(trimmed, aliases: activeGlossary).filenames(in: scoped)
         if showingFilenameSuggestions != result.suggested { showingFilenameSuggestions = result.suggested }
         if files != result.files { files = result.files }
     }
@@ -644,6 +659,39 @@ final class FileStore: ObservableObject {
         }
     }
 
+    func refreshSearchGlossary() async {
+        glossaryGeneration += 1
+        let generation = glossaryGeneration
+        let output = await runPlaudOutput(args: ["search-glossary"], timeout: 15, showError: false)
+        guard generation == glossaryGeneration else { return }
+        let next = PlaudJSON.decode([String: [String]].self, from: output) ?? [:]
+        guard next != synonyms else { return }
+        synonyms = next
+        if useSearchGlossary && !search.isEmpty { refreshFilter() }
+    }
+
+    func toggleSemanticSearch() {
+        guard contentSearchScope, !RecordingQuery(search).terms.isEmpty else { return }
+        semanticActive.toggle()
+        refreshFilter()
+    }
+
+    func updateSemanticIndex() async {
+        guard !semanticIndexing else { return }
+        semanticIndexing = true
+        indexNotice = nil
+        defer { semanticIndexing = false }
+        struct Report: Decodable { let total: Int?; let indexed: Int?; let warning: String? }
+        let output = await runPlaudOutput(args: ["search-index", "--json"], showError: false)
+        let report = PlaudJSON.decode(Report.self, from: output)
+        guard let total = report?.total, let updated = report?.indexed else {
+            indexNotice = report?.warning ?? "의미 색인을 갱신하지 못했습니다."
+            return
+        }
+        indexNotice = "의미 색인 \(total)건 · \(updated)건 갱신"
+        if semanticActive { refreshFilter(resetLimit: false) }
+    }
+
     func showMoreSearchResults() {
         guard contentSearchHasMore, !contentSearchRunning else { return }
         searchLimit += Self.searchPageSize
@@ -657,6 +705,9 @@ final class FileStore: ObservableObject {
         contentSearchGeneration &+= 1
         if resetLimit { searchLimit = Self.searchPageSize }
         let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expansions = RecordingQuery(trimmed, aliases: activeGlossary).expanded
+        if searchExpansions != expansions { searchExpansions = expansions }
+        if searchNotice != nil { searchNotice = nil }
         guard contentSearchScope, !trimmed.isEmpty else {
             if contentSearchRunning || !contentSearchQuery.isEmpty {
                 contentSearchHits = []
@@ -685,10 +736,28 @@ final class FileStore: ObservableObject {
                            searching: true) ? item.id : nil
         }
         let limit = searchLimit
-        let hits = await Task.detached(priority: .userInitiated) { [lookup] in
-            lookup(query, ids, limit + 1)
-        }.value
-        guard generation == contentSearchGeneration else { return }
+        let request = SearchRequest(query: query, ids: ids, limit: limit + 1,
+                                    semantic: semanticActive, expand: useSearchGlossary)
+        var response: SearchResponse?
+        let advanced = semanticActive || !searchExpansions.isEmpty
+        if advanced, let data = try? JSONEncoder().encode(request) {
+            let output = await runPlaudOutput(args: ["search-app"],
+                stdin: String(decoding: data, as: UTF8.self), timeout: 60, showError: false)
+            guard generation == contentSearchGeneration else { return }
+            response = PlaudJSON.decode(SearchResponse.self, from: output)
+        }
+        let hits: [Database.SearchHit]
+        if let response {
+            hits = response.hits.map(\.native)
+            searchExpansions = response.expanded
+            searchNotice = response.notice
+        } else {
+            hits = await Task.detached(priority: .userInitiated) { [lookup] in
+                lookup(query, ids, limit + 1)
+            }.value
+            guard generation == contentSearchGeneration else { return }
+            if advanced { searchNotice = "확장 검색 실패 · 일반 검색 결과만 표시합니다." }
+        }
 
         let page = hits.prefix(limit)
         contentSearchHasMore = hits.count > limit

@@ -33,6 +33,8 @@ class GlossaryEntry:
     aliases: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
     section: str = ""
+    # Only for local retrieval; never export to Plaud Hotwords.
+    search_aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,9 +96,12 @@ def parse_confirmed_entries(text: str) -> list[GlossaryEntry]:
         kind = fields[0] if fields else ""
         aliases: tuple[str, ...] = ()
         errors: tuple[str, ...] = ()
+        search_aliases: tuple[str, ...] = ()
         for part in fields[1:]:
             if part.startswith("호칭:"):
                 aliases = _split_list(part[len("호칭:") :])
+            elif part.startswith(("동의어:", "별칭:")):
+                search_aliases += _split_list(part.partition(":")[2])
             elif part.startswith("오류:"):
                 errors = _split_list(part[len("오류:") :])
         entries.append(
@@ -106,6 +111,7 @@ def parse_confirmed_entries(text: str) -> list[GlossaryEntry]:
                 aliases=aliases,
                 errors=errors,
                 section=section,
+                search_aliases=search_aliases,
             )
         )
     return entries

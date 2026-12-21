@@ -89,6 +89,8 @@ extension FileStore {
         if let path { args += ["--path", path] }
         if let context { args += ["--context", context] }
         if let autoUpdate { args += ["--auto", autoUpdate ? "on" : "off"] }
-        return GlossaryInfo.decode(await runPlaudOutput(args: args))
+        let info = GlossaryInfo.decode(await runPlaudOutput(args: args))
+        if path != nil { await refreshSearchGlossary() }
+        return info
     }
 }
