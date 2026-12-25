@@ -200,20 +200,19 @@ def parse_items(raw: str, *, recorded: date) -> list[dict]:
     """Validate the model's JSON array. Unknown kinds, unparsable or
     implausible dates (before the recording, more than ~13 months after) and
     empty titles are dropped; time is kept only with a date."""
-    text = raw.strip()
-    fence = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", text, re.S)
-    if fence:
-        text = fence.group(1)
-    else:
-        start, end = text.find("["), text.rfind("]")
-        if start == -1 or end <= start:
-            return []
-        text = text[start:end + 1]
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(data, list):
+    # The first array that parses wins. Slicing from the first "[" to the last
+    # "]" broke as soon as anything with brackets followed the JSON, such as a
+    # markdown link in a closing line (2026-12-25).
+    text, decoder, data = raw.strip(), json.JSONDecoder(), None
+    for match in re.finditer(r"\[", text):
+        try:
+            found, _ = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        if all(isinstance(entry, dict) for entry in found):
+            data = found
+            break
+    if data is None:
         return []
 
     out: list[dict] = []
@@ -287,7 +286,7 @@ def scan(storage: Storage, *, days: int = 14, limit: int = 20, model: str = "",
     Newest first, at most `limit` per call; `remaining` says how many wait for
     the next run. A failed model call is recorded and retried next time.
     """
-    from .summarize import ModelCallError
+    from .summarize import REASON_QUOTA, ModelCallError, failure_kind
     from .summarize import model_available as _available
     from .summarize import run_model as _run
     from .templates import load_template
@@ -329,6 +328,11 @@ def scan(storage: Storage, *, days: int = 14, limit: int = 20, model: str = "",
             report.failed += 1
             _record_scan(storage, rec["id"], model_id or model, "failed", 0, str(exc)[:200])
             report.details.append({"id": rec["id"], "status": "failed"})
+            # The next recording would hit the same limit. On 2026-12-06..08 a
+            # weekly limit was asked again 401 times.
+            if failure_kind(str(exc)) == REASON_QUOTA:
+                report.remaining = len(todo) - len(report.details)
+                break
             continue
         items = parse_items(raw, recorded=recorded)
         saved = _save_items(storage, rec["id"], items, now=now)

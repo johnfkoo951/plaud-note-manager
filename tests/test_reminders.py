@@ -51,6 +51,13 @@ def test_parse_rejects_garbage() -> None:
     assert parse_items('{"kind": "event"}', recorded=date(2026, 11, 20)) == []
 
 
+def test_parse_ignores_text_with_brackets_around_the_array() -> None:
+    items = json.dumps([{"kind": "todo", "title": "자료 보내기", "importance": 2}], ensure_ascii=False)
+    closing = "\n\n상태: 추출 끝남\n열기: [원고](obsidian://x)\n하실 일: 없음"
+    for raw in (items + closing, "[참고] 아래와 같습니다\n" + items, "```json\n" + items + "\n```" + closing):
+        assert [i["title"] for i in reminders.parse_items(raw, recorded=date(2026, 11, 20))] == ["자료 보내기"], raw
+
+
 def test_parse_caps_items_per_recording() -> None:
     raw = json.dumps([{"kind": "todo", "title": f"t{i}"} for i in range(20)])
     assert len(parse_items(raw, recorded=date(2026, 11, 20))) == reminders.MAX_ITEMS_PER_RECORDING
@@ -166,6 +173,21 @@ def test_scan_failure_is_retried_next_run(tmp_path: Path) -> None:
     retry = reminders.scan(storage, now=KST_NOW, run_model=lambda *_a, **_kw: "[]",
                            model_available=lambda _m: True)
     assert retry.scanned == 1
+
+
+def test_scan_stops_at_the_first_quota_error(tmp_path: Path, monkeypatch) -> None:
+    storage = _storage(tmp_path)
+    monkeypatch.setattr(reminders, "_recordings_to_scan", lambda *_a, **_kw: [
+        {"id": f"rec-{n}", "start_time": int(KST_NOW.timestamp() * 1000), "filename": "x",
+         "description": "", "summary_md": "요약"} for n in range(5)])
+    calls = []
+
+    def limited(*_a, **_kw):
+        calls.append(1)
+        raise ModelFailed("You've hit your limit · weekly limit resets Dec 8")
+
+    report = reminders.scan(storage, now=KST_NOW, run_model=limited, model_available=lambda _m: True)
+    assert (len(calls), report.failed, report.remaining) == (1, 1, 4)
 
 
 def test_due_then_ack_never_repeats(tmp_path: Path) -> None:

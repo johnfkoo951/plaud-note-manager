@@ -110,6 +110,9 @@ FAILURE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "too many requests",
             "resource_exhausted",
             "credit balance",
+            "weekly limit",
+            "session limit",
+            "hit your limit",
         ),
     ),
     (
@@ -153,7 +156,7 @@ _STATUS_REASONS = {
 }
 
 
-def _failure_kind(text: str) -> str:
+def failure_kind(text: str) -> str:
     """The REASON_* a provider's own text points to, or ""."""
     low = text.lower()
     for reason, markers in FAILURE_MARKERS:
@@ -336,7 +339,7 @@ def _cli_reason(proc: subprocess.CompletedProcess[str], *, prompt: str = "") -> 
     for line in reversed(text.splitlines()):
         line = line.strip()
         if line and line not in echoed:
-            kind = _failure_kind(line)
+            kind = failure_kind(line)
             if kind:
                 return kind
     return REASON_UNKNOWN
@@ -423,7 +426,7 @@ def _api_failure(provider: str, response: httpx.Response) -> ModelFailed:
             body = str(response.text)
         except Exception:  # an undecodable body names nothing
             body = ""
-        kind = _failure_kind(body) or REASON_REJECTED
+        kind = failure_kind(body) or REASON_REJECTED
     return ModelFailed(f"{provider} API {status}: {kind}")
 
 
